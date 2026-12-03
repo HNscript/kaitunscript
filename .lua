@@ -591,6 +591,108 @@ local function scanGuiForText(pattern)
     return found
 end
 
+-- Dò thử Get Stats với nhiều dạng tham số, trả về báo cáo chi tiết (dùng cho Test)
+function DataReader.probeGetStats()
+    local out = {}
+    local uid = LocalPlayer.UserId
+    local nm  = LocalPlayer.Name
+    local forms = {
+        { "()",              {} },
+        { "(player)",        { LocalPlayer } },
+        { "(userId)",        { uid } },
+        { "(name)",          { nm } },
+        { "({userId})",      { { uid } } },
+        { "({name})",        { { nm } } },
+        { '("All")',         { "All" } },
+        { "(userId,All)",    { uid, "All" } },
+        { '("Coins")',       { "Coins" } },
+        { '("Diamonds")',    { "Diamonds" } },
+        { '("Rank")',        { "Rank" } },
+        { '("Stars")',       { "Stars" } },
+        { '("Stats")',       { "Stats" } },
+        { '("Player")',      { "Player" } },
+        { '("Get")',         { "Get" } },
+        { '("Profile")',     { "Profile" } },
+    }
+    for _, f in ipairs(forms) do
+        local ok, res = Net.invoke("Get Stats", table.unpack(f[2]))
+        local desc
+        if not ok then
+            desc = "ERROR"
+        elseif res == nil then
+            desc = "nil"
+        elseif type(res) == "table" then
+            local n, sample = 0, {}
+            for k, v in pairs(res) do
+                n = n + 1
+                if n <= 6 then
+                    table.insert(sample, tostring(k) .. "=" .. (type(v) == "table" and "{table}" or tostring(v)))
+                end
+            end
+            desc = "table(" .. n .. ") " .. table.concat(sample, ", ")
+        else
+            desc = type(res) .. " = " .. tostring(res)
+        end
+        table.insert(out, f[1] .. " -> " .. desc)
+    end
+    -- thử thêm Map_GetReplicatedState (có thể chứa zone/unlocked)
+    local ok2, res2 = Net.invoke("Map_GetReplicatedState")
+    if ok2 and type(res2) == "table" then
+        local n, sample = 0, {}
+        for k, v in pairs(res2) do
+            n = n + 1
+            if n <= 8 then table.insert(sample, tostring(k) .. "=" .. (type(v) == "table" and "{table}" or tostring(v))) end
+        end
+        table.insert(out, "Map_GetReplicatedState -> table(" .. n .. ") " .. table.concat(sample, ", "))
+    else
+        table.insert(out, "Map_GetReplicatedState -> " .. (ok2 and "nil" or "ERROR"))
+    end
+    return out
+end
+
+-- Đọc số tiền từ GUI: tìm TextLabel số nằm cạnh icon/nhãn coin|diamond|gem
+function DataReader.getCurrencyFromGUI()
+    local coins, diamonds = nil, nil
+    local function num(t)
+        if not t then return nil end
+        t = tostring(t):gsub(",", ""):gsub("%s", "")
+        local n = tonumber(t)
+        if n then return n end
+        local v, suf = string.match(t, "^([%d%.]+)([KMBTkmbt]?)$")
+        if v then
+            local mult = ({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[(suf or ""):upper()] or 1
+            return tonumber(v) * mult
+        end
+        return nil
+    end
+    local function ctxName(obj)
+        local parts = {}
+        local o = obj
+        for _ = 1, 5 do
+            if not o then break end
+            table.insert(parts, tostring(o.Name):lower())
+            o = o.Parent
+        end
+        return table.concat(parts, "/")
+    end
+    pcall(function()
+        for _, g in ipairs(PlayerGui:GetDescendants()) do
+            if (g:IsA("TextLabel") or g:IsA("TextButton")) and g.Text and #g.Text <= 24 then
+                local n = num(g.Text)
+                if n and n >= 0 then
+                    local ctx = ctxName(g)
+                    if not coins and (ctx:find("coin") or ctx:find("cash") or ctx:find("money")) then
+                        coins = n
+                    elseif not diamonds and (ctx:find("diamond") or ctx:find("gem")) then
+                        diamonds = n
+                    end
+                end
+            end
+        end
+    end)
+    return coins, diamonds
+end
+
 -- Lấy Coins / Diamonds từ leaderstats hoặc GUI
 function DataReader.getCurrency()
     local coins, diamonds = 0, 0
@@ -620,10 +722,11 @@ function DataReader.getCurrency()
             end
         end
     end)
-    -- fallback: đọc từ GUI (dạng "1.2M")
-    if coins == 0 then
-        local t = scanGuiForText("^([%d%.]+[KMBT]?)$")
-        -- không chắc chắn -> bỏ qua
+    -- fallback: đọc từ GUI (TextLabel số nằm cạnh icon coin/diamond)
+    if coins == 0 or diamonds == 0 then
+        local gc, gd = DataReader.getCurrencyFromGUI()
+        if coins == 0 and gc then coins = gc end
+        if diamonds == 0 and gd then diamonds = gd end
     end
     STATE.coins = coins
     STATE.diamonds = diamonds
@@ -635,21 +738,41 @@ end
 -- Chuẩn hoá kết quả Get Stats: có thể là table phẳng, hoặc {Stats={...}}, hoặc mảng
 local function normalizeStats(res)
     if type(res) ~= "table" then return nil end
+    local KEYS = {"Rank","rank","Stars","stars","Coins","coins","Diamonds","diamonds","Gems","gems"}
     local function hasKeys(t)
-        for _, k in ipairs({"Rank","rank","Stars","stars","Coins","coins","Diamonds","diamonds","Gems"}) do
+        if type(t) ~= "table" then return false end
+        for _, k in ipairs(KEYS) do
             if t[k] ~= nil then return true end
         end
         return false
     end
+    -- 1) Bảng phẳng {Rank=..,Coins=..}
     if hasKeys(res) then return res end
-    for _, k in ipairs({"Stats","stats","Data","data","Profile","profile","Save","save"}) do
-        local sub = res[k]
-        if type(sub) == "table" and hasKeys(sub) then return sub end
+    -- 2) Bọc trong {Stats=..}/{Data=..}/{Profile=..}
+    for _, k in ipairs({"Stats","stats","Data","data","Profile","profile","Save","save","Player","player"}) do
+        if hasKeys(res[k]) then return res[k] end
     end
-    -- mảng: lấy phần tử đầu là table có key
+    -- 3) Bảng key theo userId / tên người chơi: res[uid] / res[tostring(uid)] / res[name]
+    local uid = LocalPlayer and LocalPlayer.UserId
+    local nm  = LocalPlayer and LocalPlayer.Name
+    for _, k in ipairs({ uid, uid and tostring(uid), nm }) do
+        if k ~= nil and hasKeys(res[k]) then return res[k] end
+    end
+    -- 4) Mảng các cặp {Name="Rank", Value=5} hoặc {Key="Coins", Value=..}
+    local flat = nil
     for _, v in pairs(res) do
-        if type(v) == "table" and hasKeys(v) then return v end
+        if type(v) == "table" then
+            local kn = v.Name or v.Key or v.Stat or v[1]
+            local vv = v.Value or v.Amount or v.Count or v[2]
+            if type(kn) == "string" and vv ~= nil then
+                flat = flat or {}
+                flat[kn] = vv
+            elseif hasKeys(v) then
+                return v
+            end
+        end
     end
+    if flat and hasKeys(flat) then return flat end
     return nil
 end
 
@@ -1434,34 +1557,57 @@ local _breakCacheZone = nil
 local BREAK_WORDS = {"coin","breakable","chest","diamond","present","safe","gift",
     "pinata","piñata","crate","barrel","ore","crystal","pile","vault","reward"}
 
-local function looksBreakable(obj)
-    -- 1) attribute-based (PS99 dùng Health / Breakable / ...)
-    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","Damage","Type","BreakableHealth"}) do
-        if obj:GetAttribute(a) ~= nil then return true end
-    end
-    -- 2) CollectionService tag (nhiều game gắn tag "Breakable")
-    local tagged = false
-    pcall(function()
-        tagged = CollectionService:HasTag(obj, "Breakable") or CollectionService:HasTag(obj, "BreakableObject")
-    end)
-    if tagged then return true end
-    -- 3) có child là NumberValue tên Health / Value
-    for _, c in ipairs(obj:GetChildren()) do
-        if c:IsA("NumberValue") and (c.Name == "Health" or c.Name == "MaxHealth") then return true end
-    end
-    -- 4) tên object / parent chứa keyword
+-- Tên KHÔNG phải breakable (biển quảng cáo, GUI 3D, hiệu ứng...) -> loại để không farm nhầm
+local BREAK_BLACKLIST = {
+    "billboard", "sign", "gui", "prompt", "display", "label", "text", "adornment",
+    "surface", "decal", "particle", "beam", "highlight", "selection", "hitbox",
+    "spawn", "portal", "teleport", "npc", "dialog", "shop", "button", "icon",
+}
+local function isBlacklisted(obj)
     local nm = obj.Name:lower()
-    for _, w in ipairs(BREAK_WORDS) do
+    for _, w in ipairs(BREAK_BLACKLIST) do
         if nm:find(w) then return true end
     end
     local par = obj.Parent
     if par and par ~= Workspace then
         local pn = par.Name:lower()
-        for _, w in ipairs(BREAK_WORDS) do
+        for _, w in ipairs(BREAK_BLACKLIST) do
             if pn:find(w) then return true end
         end
     end
     return false
+end
+
+-- Trả về 2 nếu CHẮC CHẮN breakable (Health attribute / tag / NumberValue), 1 nếu chỉ khớp tên
+local function breakScore(obj)
+    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","BreakableHealth","Damage"}) do
+        if obj:GetAttribute(a) ~= nil then return 2 end
+    end
+    local tagged = false
+    pcall(function()
+        tagged = CollectionService:HasTag(obj, "Breakable") or CollectionService:HasTag(obj, "BreakableObject")
+    end)
+    if tagged then return 2 end
+    for _, c in ipairs(obj:GetChildren()) do
+        if c:IsA("NumberValue") and (c.Name == "Health" or c.Name == "MaxHealth") then return 2 end
+    end
+    if isBlacklisted(obj) then return 0 end
+    local nm = obj.Name:lower()
+    for _, w in ipairs(BREAK_WORDS) do
+        if nm:find(w) then return 1 end
+    end
+    local par = obj.Parent
+    if par and par ~= Workspace then
+        local pn = par.Name:lower()
+        for _, w in ipairs(BREAK_WORDS) do
+            if pn:find(w) then return 1 end
+        end
+    end
+    return 0
+end
+
+local function looksBreakable(obj)
+    return breakScore(obj) > 0
 end
 
 -- Tìm 1 "phần đại diện" (BasePart) của 1 model breakable
@@ -1485,16 +1631,19 @@ local function refreshBreakCache()
     local hrp = charHRP()
     local myPos = hrp and hrp.Position or nil
     local MAXDIST = 500
+    local sureCount = 0   -- số breakable CHẮC CHẮN (score 2) đã tìm được
 
     local function consider(obj)
         if seen[obj] then return end
         if not (obj:IsA("BasePart") or obj:IsA("Model")) then return end
-        if not looksBreakable(obj) then return end
+        local sc = breakScore(obj)
+        if sc <= 0 then return end
         local part = modelPart(obj)
         if not part then return end
         if myPos and (part.Position - myPos).Magnitude > MAXDIST then return end
         seen[obj] = true
-        table.insert(_breakCache, part)
+        if sc >= 2 then sureCount = sureCount + 1 end
+        table.insert(_breakCache, { part = part, score = sc })
     end
 
     pcall(function()
@@ -1511,7 +1660,7 @@ local function refreshBreakCache()
         end
 
         -- 2) Zone model hiện tại
-        if #_breakCache == 0 then
+        if sureCount == 0 then
             local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
             if model then
                 for _, d in ipairs(model:GetDescendants()) do consider(d) end
@@ -1519,7 +1668,7 @@ local function refreshBreakCache()
         end
 
         -- 3) Quét các Model/Folder con trực tiếp của Workspace (nơi PS99 đặt breakable)
-        if #_breakCache == 0 then
+        if sureCount == 0 then
             for _, d in ipairs(Workspace:GetChildren()) do
                 if d:IsA("Model") then
                     consider(d)
@@ -1534,7 +1683,7 @@ local function refreshBreakCache()
         end
 
         -- 4) Cuối cùng: quét rộng Workspace:GetDescendants() (giới hạn) — chắc chắn bắt được
-        if #_breakCache == 0 then
+        if sureCount == 0 then
             local n = 0
             for _, d in ipairs(Workspace:GetDescendants()) do
                 if d:IsA("BasePart") or d:IsA("Model") then
@@ -1552,14 +1701,23 @@ function Teleport.nearestBreakablePart(pos, radius)
     if now() - _lastBreakScan > 2.5 or #_breakCache == 0 or _breakCacheZone ~= STATE.currentZoneName then
         refreshBreakCache()
     end
-    local best, bestDist = nil, radius or 150
-    for _, d in ipairs(_breakCache) do
-        if d and d.Parent then
-            local dist = (d.Position - pos).Magnitude
-            if dist < bestDist then bestDist = dist; best = d end
+    local r = radius or 150
+    local bestSure, bestSureDist = nil, r   -- score == 2 (chắc chắn breakable)
+    local bestMaybe, bestMaybeDist = nil, r -- score == 1 (chỉ khớp tên)
+    for _, e in ipairs(_breakCache) do
+        local part = e and e.part
+        if part and part.Parent then
+            local dist = (part.Position - pos).Magnitude
+            if (e.score or 0) >= 2 then
+                if dist < bestSureDist then bestSureDist = dist; bestSure = part end
+            elseif dist < bestMaybeDist then
+                bestMaybeDist = dist; bestMaybe = part
+            end
         end
     end
-    return best, bestDist
+    -- Ưu tiên breakable chắc chắn; chỉ dùng khớp-tên khi không có cái nào chắc chắn
+    if bestSure then return bestSure, bestSureDist end
+    return bestMaybe, bestMaybeDist
 end
 
 function Teleport.toNearestBreakable()
@@ -2479,6 +2637,12 @@ function Diagnostics.run()
         else
             mark(false, "Get Stats trả về dữ liệu", "nil — script dùng GUI/attribute thay thế")
         end
+    end
+
+    -- 3b) Dò chi tiết Get Stats để khoá đúng tham số
+    add("--- Dò Get Stats (gửi phần này cho dev) ---")
+    for _, line in ipairs(DataReader.probeGetStats()) do
+        add("  " .. line)
     end
 
     -- 4) GUI / prompt / breakable hiện có

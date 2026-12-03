@@ -39,6 +39,84 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
 
 --============================================================================
+-- 0.5 NET — truy cập ĐÚNG container remote thật của PS99
+--     Inspector xác nhận: ReplicatedStorage.Network.* (RemoteEvent/RemoteFunction)
+--     Đây là các remote THẬT đã kiểm chứng:
+--       Network.Zones_RequestPurchase        (RemoteFunction)  -> mua/mở khoá zone
+--       Network.InstanceZones_RequestPurchase(RemoteFunction)  -> mua zone trong instance
+--       Network.Ranks_ClaimReward            (RemoteEvent)     -> nhận thưởng rank
+--       Network.Ranks_ClaimAll               (RemoteEvent)     -> nhận tất cả thưởng
+--       Network.Map_GetReplicatedState       (RemoteFunction)  -> lấy state map/zone
+--       Network.Travel to Main World         (RemoteFunction)  -> về main world
+--============================================================================
+local Net = {}
+Net.root = nil
+
+local function netRoot()
+    if Net.root and Net.root.Parent then return Net.root end
+    local n = ReplicatedStorage:FindFirstChild("Network")
+    if n then Net.root = n; return n end
+    return nil
+end
+
+-- Lấy remote theo tên chính xác (trong Network)
+function Net.get(name)
+    local root = netRoot()
+    if root then
+        local r = root:FindFirstChild(name)
+        if r then return r end
+    end
+    return nil
+end
+
+-- Fire RemoteEvent theo tên
+function Net.fire(name, ...)
+    local r = Net.get(name)
+    if r and r:IsA("RemoteEvent") then
+        local args = {...}
+        local ok = pcall(function() r:FireServer(table.unpack(args)) end)
+        return ok
+    end
+    return false
+end
+
+-- Invoke RemoteFunction theo tên
+function Net.invoke(name, ...)
+    local r = Net.get(name)
+    if r and r:IsA("RemoteFunction") then
+        local args = {...}
+        local ok, res = pcall(function() return r:InvokeServer(table.unpack(args)) end)
+        if ok then return true, res end
+    end
+    return false, nil
+end
+
+-- Tìm remote đầu tiên trong Network có tên khớp pattern (fallback khi chưa biết tên)
+function Net.find(pattern)
+    local root = netRoot()
+    if not root then return nil end
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+            if d.Name:lower():find(pattern) then return d end
+        end
+    end
+    return nil
+end
+
+-- Gọi remote bất kỳ (event -> fire, function -> invoke) với tham số
+function Net.call(remote, ...)
+    if not remote then return false end
+    local args = {...}
+    if remote:IsA("RemoteEvent") then
+        return (pcall(function() remote:FireServer(table.unpack(args)) end))
+    elseif remote:IsA("RemoteFunction") then
+        local ok = pcall(function() return remote:InvokeServer(table.unpack(args)) end)
+        return ok
+    end
+    return false
+end
+
+--============================================================================
 -- 1. CẤU HÌNH NGƯỜI DÙNG (có thể sửa trực tiếp)
 --============================================================================
 local CONFIG = {
@@ -405,6 +483,9 @@ local STATE = {
     antiAFK      = CONFIG.AntiAFK,
     hatched      = 0,
     areasBought  = 0,
+    coins        = 0,
+    diamonds     = 0,
+    breakables   = 0,
     lastBuyAttempt = 0,
     lastHatch    = 0,
     lastUseItem  = 0,
@@ -501,6 +582,14 @@ end
 -- Lấy Coins / Diamonds từ leaderstats hoặc GUI
 function DataReader.getCurrency()
     local coins, diamonds = 0, 0
+    -- Chiến lược 0: đọc từ remote THẬT Network.Get Stats
+    local st = DataReader.getRemoteStats()
+    if st then
+        local c = st.Coins or st.coins or st.Money or st.money
+        if c then coins = tonumber(c) or coins end
+        local d = st.Diamonds or st.diamonds or st.Gems or st.gems
+        if d then diamonds = tonumber(d) or diamonds end
+    end
     pcall(function()
         local ls = LocalPlayer:FindFirstChild("leaderstats")
         if ls then
@@ -516,12 +605,29 @@ function DataReader.getCurrency()
         local t = scanGuiForText("^([%d%.]+[KMBT]?)$")
         -- không chắc chắn -> bỏ qua
     end
+    STATE.coins = coins
+    STATE.diamonds = diamonds
     return coins, diamonds
+end
+
+-- Đọc state thật từ Network.Get Stats (RemoteFunction) — trả về bảng stats nếu có
+function DataReader.getRemoteStats()
+    local ok, res = Net.invoke("Get Stats")
+    if ok and type(res) == "table" then return res end
+    return nil
 end
 
 -- Lấy rank hiện tại (số) + số sao
 function DataReader.getRank()
     local rank, stars = STATE.rank, STATE.stars
+    -- Chiến lược 0: đọc từ remote THẬT Network.Get Stats
+    local st = DataReader.getRemoteStats()
+    if st then
+        local r = st.Rank or st.rank or st.RankLevel or st.RankNumber
+        if r then rank = tonumber(r) or rank end
+        local s = st.Stars or st.stars
+        if s then stars = tonumber(s) or stars end
+    end
     -- Chiến lược 1: quét GUI tìm "Rank 12" hoặc "12 | Superstar"
     pcall(function()
         for _, gui in ipairs(PlayerGui:GetDescendants()) do
@@ -1040,6 +1146,32 @@ function AreaBuyer.buyNext()
     local w, zd = findZoneByNumber(nextNum)
     if not zd then return false end
 
+    -- 0) REMOTE THẬT của PS99: Network.Zones_RequestPurchase (RemoteFunction)
+    --    Thử nhiều dạng tham số để chắc chắn khớp server (số zone, tên zone, cả hai)
+    local argForms = {
+        {nextNum},
+        {zd.name},
+        {nextNum, zd.name},
+        {zd.name, nextNum},
+    }
+    for _, args in ipairs(argForms) do
+        local ok0, res0 = Net.invoke("Zones_RequestPurchase", table.unpack(args))
+        if ok0 and res0 ~= false then
+            STATE.action = "Mở khoá (Zones_RequestPurchase): " .. zd.name
+            STATE.areasBought = STATE.areasBought + 1
+            return true
+        end
+    end
+    -- 0b) Zone trong instance (nếu đang ở chế độ instance)
+    for _, args in ipairs(argForms) do
+        local okI, resI = Net.invoke("InstanceZones_RequestPurchase", table.unpack(args))
+        if okI and resI ~= false then
+            STATE.action = "Mở khoá (InstanceZones_RequestPurchase): " .. zd.name
+            STATE.areasBought = STATE.areasBought + 1
+            return true
+        end
+    end
+
     -- 1) Prompt cổng: Buy / Unlock / Open / Pay
     local ok = Interact.firePromptByText({"unlock","buy","open","pay","purchase"}, true)
     if ok then
@@ -1189,6 +1321,9 @@ function Farmer.tick()
     if CONFIG.WalkToBreakable then
         local ok, res = pcall(Teleport.toNearestBreakable)
         moved = ok and res or false
+    end
+    if moved then
+        STATE.breakables = STATE.breakables + 1
     end
 
     -- Nếu không tìm thấy breakable -> đi dạo quanh zone để pet gặp breakable
@@ -1387,9 +1522,20 @@ end
 function QuestEngine.claimRankRewards()
     if QuestEngine._lastClaim and now() - QuestEngine._lastClaim < 20 then return end
     QuestEngine._lastClaim = now()
-    -- 1) bấm nút Claim/Collect/Reward thật trong GUI
+
+    -- 1) REMOTE THẬT: Network.Ranks_ClaimAll (RemoteEvent) - nhận tất cả
+    local firedAll = Net.fire("Ranks_ClaimAll")
+    -- 2) REMOTE THẬT: Network.Ranks_ClaimReward (RemoteEvent) - nhận từng cái
+    local firedOne = Net.fire("Ranks_ClaimReward")
+    if firedAll or firedOne then
+        STATE.action = "Nhận thưởng rank (remote)"
+        return
+    end
+
+    -- 3) Bấm nút Claim/Collect/Reward thật trong GUI
     if Interact.clickText("claim", true) or Interact.clickText("collect", true) then return end
-    -- 2) fallback remote
+
+    -- 4) fallback: quét remote bất kỳ có claim/reward + rank/quest
     pcall(function()
         for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
             if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
@@ -1794,6 +1940,10 @@ function GUI.build()
     addStatRow("zone",    "🗺  Zone Farm",     COLORS.text)
     addStatRow("action",  "⚡ Đang làm gì",     COLORS.green)
     addStatRow("rank",    "🏆 Rank",           COLORS.accent2)
+    addStatRow("coins",   "💰 Coins",          COLORS.accent2)
+    addStatRow("diamonds","💎 Diamonds",       COLORS.accent)
+    addStatRow("hatch",   "🐾 Đã hatch",       COLORS.text)
+    addStatRow("area",    "🏠 Area đã mở",     COLORS.text)
     addStatRow("antiafk", "🛡  Anti-AFK",       COLORS.green)
     addStatRow("progress","📈 Tiến trình",      COLORS.dim)
 
@@ -1906,10 +2056,14 @@ function GUI.update()
     statLabels.zone.Text = string.format("W%d • %s", STATE.currentWorld, STATE.currentZoneName)
     statLabels.action.Text = STATE.action
     statLabels.rank.Text = string.format("%d • %s", STATE.rank, STATE.rankTitle)
+    statLabels.coins.Text = fmtNum(STATE.coins)
+    statLabels.diamonds.Text = fmtNum(STATE.diamonds)
+    statLabels.hatch.Text = fmtNum(STATE.hatched)
+    statLabels.area.Text = fmtNum(STATE.areasBought)
     statLabels.antiafk.Text = CONFIG.AntiAFK and "BẬT ✓" or "TẮT ✕"
     statLabels.antiafk.TextColor3 = CONFIG.AntiAFK and COLORS.green or COLORS.red
-    statLabels.progress.Text = string.format("Zone %d/279 • Hatch %d • Area %d",
-        STATE.currentZone, STATE.hatched, STATE.areasBought)
+    statLabels.progress.Text = string.format("Zone %d/279 • Farm %d lượt",
+        STATE.currentZone, STATE.breakables)
 end
 
 --============================================================================
@@ -1949,6 +2103,7 @@ function Main.start()
             if t - lastDetect >= 3 then
                 lastDetect = t
                 pcall(DataReader.getRank)
+                pcall(DataReader.getCurrency)
                 pcall(DataReader.detectCurrentZone)
             end
 

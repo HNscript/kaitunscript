@@ -34,6 +34,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace         = game:GetService("Workspace")
 local StarterGui        = game:GetService("StarterGui")
 local HttpService       = game:GetService("HttpService")
+local CollectionService = game:GetService("CollectionService")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
@@ -152,6 +153,8 @@ local CONFIG = {
     -- Teleport
     TeleportHeight      = 6,      -- độ cao khi dịch chuyển (tránh kẹt)
     WalkToBreakable     = true,   -- đi tới breakable gần nhất
+    FarmRadius          = 150,    -- bán kính tìm breakable quanh nhân vật
+    FarmStandDistance   = 18,     -- đứng yên nếu cách breakable <= khoảng này (để pet đánh)
 
     -- Debug
     Verbose             = false,
@@ -814,7 +817,9 @@ function Interact.findButtons(pattern, onlyVisible)
     pcall(function()
         for _, o in ipairs(PlayerGui:GetDescendants()) do
             if Interact.isButton(o) and not isOwnGui(o) then
-                local txt = tostring(o.Text or o.Name or ""):lower()
+                local rawTxt = o.Text
+                if rawTxt == nil or rawTxt == "" then rawTxt = o.Name end
+                local txt = tostring(rawTxt or ""):lower()
                 if (not pattern) or txt:find(pattern) then
                     if (not onlyVisible) or Interact.isVisible(o) then
                         table.insert(list, o)
@@ -1064,15 +1069,25 @@ local BREAK_WORDS = {"coin","breakable","chest","diamond","present","safe","gift
     "pinata","piñata","crate","barrel","ore","crystal","pile","vault","reward"}
 
 local function looksBreakable(obj)
-    -- attribute-based
-    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","Damage","Type"}) do
+    -- 1) attribute-based (PS99 dùng Health / Breakable / ...)
+    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","Damage","Type","BreakableHealth"}) do
         if obj:GetAttribute(a) ~= nil then return true end
     end
+    -- 2) CollectionService tag (nhiều game gắn tag "Breakable")
+    local tagged = false
+    pcall(function()
+        tagged = CollectionService:HasTag(obj, "Breakable") or CollectionService:HasTag(obj, "BreakableObject")
+    end)
+    if tagged then return true end
+    -- 3) có child là NumberValue tên Health / Value
+    for _, c in ipairs(obj:GetChildren()) do
+        if c:IsA("NumberValue") and (c.Name == "Health" or c.Name == "MaxHealth") then return true end
+    end
+    -- 4) tên object / parent chứa keyword
     local nm = obj.Name:lower()
     for _, w in ipairs(BREAK_WORDS) do
         if nm:find(w) then return true end
     end
-    -- tên parent cũng có thể chứa keyword
     local par = obj.Parent
     if par and par ~= Workspace then
         local pn = par.Name:lower()
@@ -1083,50 +1098,108 @@ local function looksBreakable(obj)
     return false
 end
 
+-- Tìm 1 "phần đại diện" (BasePart) của 1 model breakable
+local function modelPart(model)
+    if model:IsA("BasePart") then return model end
+    local prim = model.PrimaryPart
+    if prim then return prim end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then return d end
+    end
+    return nil
+end
+
+-- Quét sâu để tìm breakable: ưu tiên folder/map chứa chữ "breakable", rồi zone model,
+-- rồi mới quét Workspace:GetDescendants() có giới hạn khoảng cách.
 local function refreshBreakCache()
     _lastBreakScan = now()
     _breakCacheZone = STATE.currentZoneName
     _breakCache = {}
     local seen = {}
+    local hrp = charHRP()
+    local myPos = hrp and hrp.Position or nil
+    local MAXDIST = 500
+
+    local function consider(obj)
+        if seen[obj] then return end
+        if not (obj:IsA("BasePart") or obj:IsA("Model")) then return end
+        if not looksBreakable(obj) then return end
+        local part = modelPart(obj)
+        if not part then return end
+        if myPos and (part.Position - myPos).Magnitude > MAXDIST then return end
+        seen[obj] = true
+        table.insert(_breakCache, part)
+    end
+
     pcall(function()
-        local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
-        if model then
-            -- quét trong zone model (nhẹ, chính xác)
-            for _, d in ipairs(model:GetDescendants()) do
-                if d:IsA("BasePart") and looksBreakable(d) and not seen[d] then
-                    seen[d] = true
-                    table.insert(_breakCache, d)
+        -- 1) Tìm container tên có "breakable" ở mọi nơi trong Workspace (nông)
+        local containers = {}
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if (d:IsA("Folder") or d:IsA("Model")) and d.Name:lower():find("breakable") then
+                table.insert(containers, d)
+            end
+            if #containers >= 6 then break end
+        end
+        for _, c in ipairs(containers) do
+            for _, d in ipairs(c:GetDescendants()) do consider(d) end
+        end
+
+        -- 2) Zone model hiện tại
+        if #_breakCache == 0 then
+            local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
+            if model then
+                for _, d in ipairs(model:GetDescendants()) do consider(d) end
+            end
+        end
+
+        -- 3) Quét các Model/Folder con trực tiếp của Workspace (nơi PS99 đặt breakable)
+        if #_breakCache == 0 then
+            for _, d in ipairs(Workspace:GetChildren()) do
+                if d:IsA("Model") then
+                    consider(d)
+                    -- quét cả part con của model
+                    for _, p in ipairs(d:GetDescendants()) do
+                        if p:IsA("BasePart") then consider(p) end
+                    end
+                elseif d:IsA("Folder") then
+                    for _, p in ipairs(d:GetDescendants()) do consider(p) end
                 end
             end
         end
-        -- nếu zone model không có breakable -> quét direct children của Workspace quanh nhân vật
+
+        -- 4) Cuối cùng: quét rộng Workspace:GetDescendants() (giới hạn) — chắc chắn bắt được
         if #_breakCache == 0 then
-            local hrp = charHRP()
-            if hrp then
-                for _, d in ipairs(Workspace:GetChildren()) do
-                    if d:IsA("BasePart") and looksBreakable(d)
-                       and (d.Position - hrp.Position).Magnitude < 400 and not seen[d] then
-                        seen[d] = true; table.insert(_breakCache, d)
-                    end
+            local n = 0
+            for _, d in ipairs(Workspace:GetDescendants()) do
+                if d:IsA("BasePart") or d:IsA("Model") then
+                    consider(d)
+                    n = n + 1
+                    if n > 12000 then break end
                 end
             end
         end
     end)
 end
 
-function Teleport.toNearestBreakable()
-    local hrp = charHRP()
-    if not hrp then return false end
+-- Trả về part breakable gần nhất trong bán kính (không teleport)
+function Teleport.nearestBreakablePart(pos, radius)
     if now() - _lastBreakScan > 2.5 or #_breakCache == 0 or _breakCacheZone ~= STATE.currentZoneName then
         refreshBreakCache()
     end
-    local best, bestDist = nil, 120
+    local best, bestDist = nil, radius or 150
     for _, d in ipairs(_breakCache) do
-        if d.Parent then
-            local dist = (d.Position - hrp.Position).Magnitude
+        if d and d.Parent then
+            local dist = (d.Position - pos).Magnitude
             if dist < bestDist then bestDist = dist; best = d end
         end
     end
+    return best, bestDist
+end
+
+function Teleport.toNearestBreakable()
+    local hrp = charHRP()
+    if not hrp then return false end
+    local best = Teleport.nearestBreakablePart(hrp.Position, 150)
     if best then
         pcall(function()
             hrp.CFrame = CFrame.new(best.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
@@ -1221,8 +1294,10 @@ function AreaBuyer.buyNext()
         return true
     end
 
-    -- 4) Thử teleport tới zone kế rồi tìm prompt (giữ nguyên state nếu thất bại)
+    -- 4) Thử teleport tới zone kế rồi tìm prompt (giữ nguyên state + VỊ TRÍ nếu thất bại)
     local savedWorld, savedZone, savedName = STATE.currentWorld, STATE.currentZone, STATE.currentZoneName
+    local hrp0 = charHRP()
+    local savedCF = hrp0 and hrp0.CFrame or nil
     Teleport.toZone(nextNum)
     task.wait(0.3)
     if Interact.firePromptByText({"unlock","buy","open","pay"}, true) then
@@ -1231,6 +1306,10 @@ function AreaBuyer.buyNext()
         return true
     end
     STATE.currentWorld, STATE.currentZone, STATE.currentZoneName = savedWorld, savedZone, savedName
+    -- trả nhân vật về chỗ cũ để không bị "tele qua chỗ khác"
+    if savedCF then
+        pcall(function() hrp0.CFrame = savedCF end)
+    end
 
     STATE.action = "Đang cố mở khoá: " .. zd.name
     return false
@@ -1315,27 +1394,35 @@ local Farmer = {}
 
 function Farmer.tick()
     if not CONFIG.AutoFarm then return end
-    STATE.action = "Farm breakables @ " .. STATE.currentZoneName
+    local hrp = charHRP()
+    if not hrp then return end
 
-    local moved = false
-    if CONFIG.WalkToBreakable then
-        local ok, res = pcall(Teleport.toNearestBreakable)
-        moved = ok and res or false
-    end
-    if moved then
-        STATE.breakables = STATE.breakables + 1
-    end
+    -- Tìm breakable gần nhất trong bán kính farm (KHÔNG teleport ra xa)
+    local target, dist = Teleport.nearestBreakablePart(hrp.Position, CONFIG.FarmRadius)
 
-    -- Nếu không tìm thấy breakable -> đi dạo quanh zone để pet gặp breakable
-    if not moved then
-        local hrp = charHRP()
-        if hrp then
-            Farmer._walk = (Farmer._walk or 0) + 1
-            local ang = Farmer._walk * 1.1
-            local r = 18
+    if target then
+        -- Đứng yên để pet tự đánh; chỉ nhích khi ở quá xa breakable
+        if dist and dist > CONFIG.FarmStandDistance then
             pcall(function()
-                hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r))
+                hrp.CFrame = CFrame.new(target.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
             end)
+            STATE.breakables = STATE.breakables + 1
+            STATE.action = "Farm @ " .. STATE.currentZoneName .. " (tới breakable)"
+        else
+            STATE.action = "Farm @ " .. STATE.currentZoneName .. " (đứng đánh)"
+        end
+        -- ghi nhớ điểm farm để quay lại nếu bị đẩy ra
+        Farmer._anchor = target.Position
+    else
+        -- Không thấy breakable: đứng yên tại anchor (không xoáy bay đi)
+        STATE.action = "Farm @ " .. STATE.currentZoneName .. " (chờ breakable)"
+        if Farmer._anchor then
+            local d = (hrp.Position - Farmer._anchor).Magnitude
+            if d > 30 then
+                pcall(function()
+                    hrp.CFrame = CFrame.new(Farmer._anchor + Vector3.new(0, CONFIG.TeleportHeight, 0))
+                end)
+            end
         end
     end
 
@@ -1558,7 +1645,17 @@ local Progression = {}
 function Progression.tick()
     if not CONFIG.AutoTeleport and not CONFIG.AutoBuyArea then return end
 
-    if CONFIG.AutoBuyArea and now() - STATE.lastBuyAttempt > 10 then
+    -- CHỈ tiến sang area kế khi zone hiện tại đã "sạch" breakable (farm xong),
+    -- tránh việc cứ 10s lại teleport đi chỗ khác trong lúc đang farm.
+    local hrp = charHRP()
+    local hasBreakable = false
+    if hrp then
+        local tgt = Teleport.nearestBreakablePart(hrp.Position, CONFIG.FarmRadius)
+        hasBreakable = tgt ~= nil
+    end
+    if hasBreakable then return end   -- còn breakable -> đứng farm tiếp
+
+    if CONFIG.AutoBuyArea and now() - STATE.lastBuyAttempt > 15 then
         STATE.lastBuyAttempt = now()
         local ok = AreaBuyer.buyNext()
         if ok and CONFIG.AutoTeleport then
@@ -1802,19 +1899,18 @@ function Diagnostics.run()
     end
 
     -- 4) GUI / prompt / breakable hiện có
+    local guiDesc = 0
+    pcall(function() guiDesc = #PlayerGui:GetDescendants() end)
     local btnCount = #Interact.findButtons(".", false)
-    mark(btnCount > 0, "Nút GUI tìm thấy", btnCount)
+    mark(btnCount > 0, "Nút GUI tìm thấy", btnCount .. " (PlayerGui có " .. guiDesc .. " object)")
     local prompts = Interact.allPrompts(true)
     mark(#prompts > 0, "ProximityPrompt tìm thấy", #prompts)
-    local brk = 0
-    pcall(function()
-        for _, d in ipairs(Workspace:GetDescendants()) do
-            if d:IsA("BasePart") and (d:GetAttribute("Health") or d:GetAttribute("Breakable")) then
-                brk = brk + 1
-            end
-        end
-    end)
-    mark(brk > 0, "Breakable (Health/Breakable) tìm thấy", brk)
+    -- breakable: dùng đúng bộ quét sâu của script
+    local hrp = charHRP()
+    local brkPart, brkDist = nil, nil
+    if hrp then brkPart, brkDist = Teleport.nearestBreakablePart(hrp.Position, 9999) end
+    mark(brkPart ~= nil, "Breakable tìm thấy",
+        brkPart and (tostring(brkPart.Name) .. " @ " .. string.format("%.0f", brkDist or 0) .. " studs") or "0")
 
     -- 5) Zone hiện tại đọc được
     local z = DataReader.detectCurrentZone()

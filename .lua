@@ -2440,7 +2440,7 @@ function GUI.build()
     -- Main frame
     local main = Instance.new("Frame")
     main.Name = "Main"
-    main.Size = UDim2.new(0, 340, 0, 0)
+    main.Size = UDim2.new(0, 660, 0, 0)
     main.AutomaticSize = Enum.AutomaticSize.Y
     main.Position = UDim2.new(0, 24, 0, 24)
     main.BackgroundColor3 = COLORS.bg
@@ -2453,22 +2453,22 @@ function GUI.build()
 
     -- Header
     local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 54)
+    header.Size = UDim2.new(1, 0, 0, 46)
     header.BackgroundColor3 = COLORS.panel
     header.BorderSizePixel = 0
     header.Parent = main
     corner(header, 12)
 
-    local title = makeLabel(header, "HN KAITUN RANK", UDim2.new(1, -70, 0, 26), UDim2.new(0, 14, 0, 8), COLORS.accent, true)
-    title.TextSize = 18
+    local title = makeLabel(header, "HN KAITUN RANK", UDim2.new(0, 200, 0, 22), UDim2.new(0, 14, 0, 6), COLORS.accent, true)
+    title.TextSize = 17
 
-    local subtitle = makeLabel(header, "Pet Simulator 99 • World 1 → 4", UDim2.new(1, -70, 0, 18), UDim2.new(0, 14, 0, 32), COLORS.dim, false)
-    subtitle.TextSize = 12
+    local subtitle = makeLabel(header, "PS99 • W1→W4 • Auto Rank", UDim2.new(0, 260, 0, 18), UDim2.new(0, 14, 0, 25), COLORS.dim, false)
+    subtitle.TextSize = 11
 
     -- Nút minimize
     local minBtn = Instance.new("TextButton")
     minBtn.Size = UDim2.new(0, 26, 0, 26)
-    minBtn.Position = UDim2.new(1, -64, 0, 14)
+    minBtn.Position = UDim2.new(1, -64, 0, 10)
     minBtn.BackgroundColor3 = COLORS.panel2
     minBtn.Text = "—"
     minBtn.Font = Enum.Font.GothamBold
@@ -2481,7 +2481,7 @@ function GUI.build()
     -- Nút close
     local closeBtn = Instance.new("TextButton")
     closeBtn.Size = UDim2.new(0, 26, 0, 26)
-    closeBtn.Position = UDim2.new(1, -34, 0, 14)
+    closeBtn.Position = UDim2.new(1, -34, 0, 10)
     closeBtn.BackgroundColor3 = COLORS.red
     closeBtn.Text = "X"
     closeBtn.Font = Enum.Font.GothamBold
@@ -2497,7 +2497,7 @@ function GUI.build()
     body.Size = UDim2.new(1, 0, 0, 0)
     body.AutomaticSize = Enum.AutomaticSize.Y
     body.BackgroundTransparency = 1
-    body.Position = UDim2.new(0, 0, 0, 58)
+    body.Position = UDim2.new(0, 0, 0, 50)
     body.Parent = main
 
     local bodyPad = Instance.new("UIPadding")
@@ -2529,42 +2529,47 @@ function GUI.build()
     statPad.PaddingBottom = UDim.new(0, 10)
     statPad.Parent = statPanel
 
-    local statList = Instance.new("UIListLayout")
-    statList.Padding = UDim.new(0, 6)
-    statList.SortOrder = Enum.SortOrder.LayoutOrder
-    statList.Parent = statPanel
+    -- Lưới NGANG: mỗi stat là 1 "chip" nhỏ (4 cột) -> gọn hơn nhiều so với 11 hàng dọc
+    local statGrid = Instance.new("UIGridLayout")
+    statGrid.CellSize = UDim2.new(0.32, 0, 0, 36)
+    statGrid.CellPadding = UDim2.new(0.02, 0, 0, 5)
+    statGrid.SortOrder = Enum.SortOrder.LayoutOrder
+    statGrid.Parent = statPanel
 
     local statRowCount = 0
     local function addStatRow(key, label, color)
         statRowCount = statRowCount + 1
-        local row = Instance.new("Frame")
-        row.Size = UDim2.new(1, 0, 0, 20)
-        row.BackgroundTransparency = 1
-        row.LayoutOrder = statRowCount
-        row.Parent = statPanel
+        local chip = Instance.new("Frame")
+        chip.BackgroundColor3 = COLORS.panel2
+        chip.BackgroundTransparency = 0.35
+        chip.BorderSizePixel = 0
+        chip.LayoutOrder = statRowCount
+        chip.Parent = statPanel
+        corner(chip, 7)
 
-        local nameLbl = makeLabel(row, label, UDim2.new(0.42, 0, 1, 0), UDim2.new(0, 0, 0, 0), COLORS.dim, false)
-        nameLbl.TextSize = 13
+        local nameLbl = makeLabel(chip, label, UDim2.new(1, -12, 0, 13), UDim2.new(0, 6, 0, 3), COLORS.dim, false)
+        nameLbl.TextSize = 10
+        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
-        local valLbl = makeLabel(row, "—", UDim2.new(0.58, 0, 1, 0), UDim2.new(0.42, 0, 0, 0), color or COLORS.text, true)
-        valLbl.TextSize = 13
-        valLbl.TextXAlignment = Enum.TextXAlignment.Right
+        local valLbl = makeLabel(chip, "—", UDim2.new(1, -12, 0, 16), UDim2.new(0, 6, 0, 16), color or COLORS.text, true)
+        valLbl.TextSize = 12
+        valLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
         statLabels[key] = valLbl
-        return row
+        return chip
     end
 
-    addStatRow("uptime",  "⏱  Uptime",        COLORS.accent)
-    addStatRow("zone",    "🗺  Zone Farm",     COLORS.text)
-    addStatRow("action",  "⚡ Đang làm gì",     COLORS.green)
-    addStatRow("quest",   "📜 Quest hiện tại",  COLORS.accent)
-    addStatRow("rank",    "🏆 Rank",           COLORS.accent2)
-    addStatRow("coins",   "💰 Coins",          COLORS.accent2)
-    addStatRow("diamonds","💎 Diamonds",       COLORS.accent)
-    addStatRow("hatch",   "🐾 Đã hatch",       COLORS.text)
-    addStatRow("area",    "🏠 Area đã mở",     COLORS.text)
-    addStatRow("antiafk", "🛡  Anti-AFK",       COLORS.green)
-    addStatRow("progress","📈 Tiến trình",      COLORS.dim)
+    addStatRow("uptime",  "⏱ Uptime",      COLORS.accent)
+    addStatRow("zone",    "🗺 Zone Farm",   COLORS.text)
+    addStatRow("rank",    "🏆 Rank",        COLORS.accent2)
+    addStatRow("antiafk", "🛡 Anti-AFK",    COLORS.green)
+    addStatRow("action",  "⚡ Đang làm gì",  COLORS.green)
+    addStatRow("quest",   "📜 Quest",       COLORS.accent)
+    addStatRow("coins",   "💰 Coins",       COLORS.accent2)
+    addStatRow("diamonds","💎 Diamonds",    COLORS.accent)
+    addStatRow("hatch",   "🐾 Hatch",       COLORS.text)
+    addStatRow("area",    "🏠 Area",        COLORS.text)
+    addStatRow("progress","📈 Tiến trình",   COLORS.dim)
 
     -- ---- Khối TOGGLE ----
     local togglePanel = Instance.new("Frame")
@@ -2608,6 +2613,7 @@ function GUI.build()
         btn.TextSize = 12
         btn.BorderSizePixel = 0
         btn.AutoButtonColor = false
+        btn.TextTruncate = Enum.TextTruncate.AtEnd
         btn.Parent = grid
         corner(btn, 7)
         toggleButtons[key] = {btn = btn, cfgKey = cfgKey, label = label}
@@ -2633,16 +2639,6 @@ function GUI.build()
     addToggle("allworld","Farm 4 World", "FarmAllWorlds")
 
     -- Hàng chọn World: W1 / W2 / W3 / W4
-    local worldRow = Instance.new("Frame")
-    worldRow.Size = UDim2.new(1, 0, 0, 30)
-    worldRow.BackgroundTransparency = 1
-    worldRow.Parent = grid
-    local worldLayout = Instance.new("UIGridLayout")
-    worldLayout.CellSize = UDim2.new(0.235, 0, 0, 30)
-    worldLayout.CellPadding = UDim2.new(0.02, 0, 0, 0)
-    worldLayout.FillDirection = Enum.FillDirection.Horizontal
-    worldLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    worldLayout.Parent = worldRow
     local worldBtns = {}
     for w = 1, 4 do
         local wb = Instance.new("TextButton")
@@ -2653,8 +2649,8 @@ function GUI.build()
         wb.TextSize = 12
         wb.BorderSizePixel = 0
         wb.AutoButtonColor = false
-        wb.LayoutOrder = w
-        wb.Parent = worldRow
+        wb.LayoutOrder = 100 + w
+        wb.Parent = grid
         corner(wb, 7)
         worldBtns[w] = wb
         wb.MouseButton1Click:Connect(function()
@@ -2671,10 +2667,11 @@ function GUI.build()
 
     -- Nút Inspector: dump cấu trúc game thật (remotes, prompts, buttons, breakables)
     local inspectBtn = Instance.new("TextButton")
-    inspectBtn.Size = UDim2.new(1, 0, 0, 30)
-    inspectBtn.Position = UDim2.new(0, 0, 0, 0)
+    inspectBtn.Size = UDim2.new(1, 0, 0, 26)
+    inspectBtn.LayoutOrder = 200
     inspectBtn.BackgroundColor3 = COLORS.panel2
     inspectBtn.Text = "🔍 Inspector"
+    inspectBtn.TextTruncate = Enum.TextTruncate.AtEnd
     inspectBtn.Font = Enum.Font.GothamMedium
     inspectBtn.TextColor3 = COLORS.accent
     inspectBtn.TextSize = 12
@@ -2688,10 +2685,11 @@ function GUI.build()
 
     -- Nút Test: kiểm tra nhanh script có "ăn" trên PS99 thật không
     local testBtn = Instance.new("TextButton")
-    testBtn.Size = UDim2.new(1, 0, 0, 30)
-    testBtn.Position = UDim2.new(0, 0, 0, 0)
+    testBtn.Size = UDim2.new(1, 0, 0, 26)
+    testBtn.LayoutOrder = 201
     testBtn.BackgroundColor3 = COLORS.panel2
-    testBtn.Text = "🧪 Test (kiểm tra remote thật)"
+    testBtn.Text = "🧪 Test remote"
+    testBtn.TextTruncate = Enum.TextTruncate.AtEnd
     testBtn.Font = Enum.Font.GothamMedium
     testBtn.TextColor3 = COLORS.green
     testBtn.TextSize = 12
@@ -2708,7 +2706,7 @@ function GUI.build()
     minBtn.MouseButton1Click:Connect(function()
         minimized = not minimized
         body.Visible = not minimized
-        main.Size = minimized and UDim2.new(0, 340, 0, 54) or UDim2.new(0, 340, 0, 0)
+        main.Size = minimized and UDim2.new(0, 660, 0, 46) or UDim2.new(0, 660, 0, 0)
         minBtn.Text = minimized and "+" or "—"
     end)
     closeBtn.MouseButton1Click:Connect(function()

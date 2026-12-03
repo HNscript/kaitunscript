@@ -502,6 +502,7 @@ local STATE = {
     lastAntiAFK  = 0,
     quests       = {},          -- danh sách quest đang active
     questText    = "Đang đọc quest...",
+    breakInfo    = "",
     forceHatch   = false,       -- quest yêu cầu hatch
     lagOptimized = false,
 }
@@ -669,8 +670,13 @@ local HUD_KEYWORDS = {
 local function parseNum(t)
     if t == nil then return nil end
     local s = tostring(t)
+    -- PS99 hay dùng RichText -> bỏ hết tag <b>, <font ...>, </...>
+    s = s:gsub("<[^>]->", "")
+    s = s:gsub("&nbsp;", " ")
+    s = s:gsub("\194\160", " ")
     s = s:gsub("^%s+", ""):gsub("%s+$", "")
     s = s:gsub("^%+", "")
+    s = s:gsub("^[xX]%s*", "")
     s = s:gsub(",", "")
     s = s:gsub("%s+", "")
     local n = tonumber(s)
@@ -755,7 +761,7 @@ end
 -- Quét HUD -> { coins=, diamonds=, rank=, stars= } + danh sách ứng viên (cho Test)
 function DataReader.scanHud()
     local best = {}
-    local candidates = {}
+    local candidates, candSeen = {}, {}
     for _, root in ipairs(guiRoots()) do
         pcall(function()
             for _, g in ipairs(root:GetDescendants()) do
@@ -773,6 +779,12 @@ function DataReader.scanHud()
                         if (n and n >= 0) or inlineNum then
                             local nearCtx, farCtx = contextOf(g)
                             local lname = g.Name:lower()
+                            -- Ngữ cảnh "cửa hàng / nâng cấp / giá" -> KHÔNG phải HUD tiền tệ
+                            local shopCtx = false
+                            for _, bad in ipairs({ "shop", "store", "upgrade", "pass", "purchase",
+                                                   "price", "cost", "buy", "offer", "deal", "robux" }) do
+                                if nearCtx:find(bad, 1, true) then shopCtx = true; break end
+                            end
                             for group, kws in pairs(HUD_KEYWORDS) do
                                 local score, hitText = 0, false
                                 for _, kw in ipairs(kws) do
@@ -786,14 +798,36 @@ function DataReader.scanHud()
                                     score = score + 10   -- "Rank 12": chữ + số ngay trong label
                                     val = inlineNum
                                 end
+                                if shopCtx and (group == "coins" or group == "diamonds") then
+                                    score = score - 12   -- gần như loại khỏi HUD tiền tệ
+                                end
                                 if score > 0 and val then
                                     local cur = best[group]
-                                    if not cur or score > cur.score then
+                                    -- Với TIỀN TỆ: ưu tiên số LỚN (coin/diamond thật luôn lớn),
+                                    -- bỏ qua "0" nếu đã có lựa chọn khác > 0.
+                                    local better
+                                    if not cur then
+                                        better = true
+                                    elseif group == "coins" or group == "diamonds" then
+                                        if cur.value <= 0 and val > 0 then
+                                            better = true
+                                        elseif (val > 0) == (cur.value > 0) and val > cur.value * 1.5 then
+                                            better = true
+                                        elseif score >= cur.score + 8 then
+                                            better = true
+                                        end
+                                    else
+                                        better = score > cur.score
+                                    end
+                                    if better then
                                         best[group] = { score = score, value = val, text = txt, ctx = nearCtx }
                                     end
                                     if #candidates < 80 then
-                                        table.insert(candidates,
-                                            string.format("[%s] %q  <-  %s", group, tostring(txt), nearCtx))
+                                        local line = string.format("[%s] %q  <-  %s", group, tostring(txt), nearCtx)
+                                        if not candSeen[line] then
+                                            candSeen[line] = true
+                                            table.insert(candidates, line)
+                                        end
                                     end
                                 end
                             end
@@ -1088,7 +1122,60 @@ function DataReader.getRank()
     return STATE.rank, STATE.stars
 end
 -- Xác định zone hiện tại dựa trên vị trí nhân vật
+-- Bảng tra tên zone (lowercase) -> {n=, w=} để đọc zone TỪ CHÍNH GUI CỦA GAME
+local ZONE_NAME_INDEX = nil
+local function buildZoneNameIndex()
+    ZONE_NAME_INDEX = {}
+    for w = 1, 4 do
+        for _, z in ipairs(getWorldZones(w)) do
+            local key = tostring(z.name):lower():gsub("%s+", " ")
+            if not ZONE_NAME_INDEX[key] then ZONE_NAME_INDEX[key] = { n = z.n, w = w } end
+        end
+    end
+end
+
+-- Đọc tên zone từ text trên HUD (PS99 luôn hiện tên khu vực đang đứng).
+-- Đây là cách CHÍNH XÁC NHẤT: khớp đúng chuỗi với 279 tên zone đã biết.
+function DataReader.detectZoneFromGui()
+    if not ZONE_NAME_INDEX then buildZoneNameIndex() end
+    local best, bestLen = nil, 0
+    for _, root in ipairs(guiRoots()) do
+        pcall(function()
+            for _, g in ipairs(root:GetDescendants()) do
+                if (g:IsA("TextLabel") or g:IsA("TextButton")) and not isOwnGui(g) then
+                    local txt = g.Text
+                    if txt and #txt >= 3 and #txt <= 40 then
+                        local key = txt:lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+                        local hit = ZONE_NAME_INDEX[key]
+                        if not hit then
+                            -- text có thể kèm tiền tố, vd "World 4 - Fantasy Spawn"
+                            for zname, info in pairs(ZONE_NAME_INDEX) do
+                                if #zname >= 4 and key:find(zname, 1, true) then
+                                    if #zname > bestLen then bestLen = #zname; best = info end
+                                end
+                            end
+                        else
+                            if #key > bestLen then bestLen = #key; best = hit end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    return best
+end
+
 function DataReader.detectCurrentZone()
+    -- ƯU TIÊN 1: đọc tên zone từ HUD của game (khớp 279 tên đã biết) — chạy được cả khi chưa có char
+    local guiZone = DataReader.detectZoneFromGui()
+    if guiZone then
+        STATE.currentZone = guiZone.n
+        STATE.currentWorld = guiZone.w
+        local _, zdg = findZoneByNumber(guiZone.n)
+        if zdg then STATE.currentZoneName = zdg.name end
+        return STATE.currentZone
+    end
+
     local char = LocalPlayer.Character
     if not char then return STATE.currentZone end
     local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -2103,32 +2190,60 @@ function Farmer.tick()
     if not CONFIG.AutoFarm then return end
     local hrp = charHRP()
     if not hrp then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
 
-    -- Tìm breakable gần nhất trong bán kính farm (KHÔNG teleport ra xa)
+    -- Tìm breakable gần nhất trong bán kính farm
     local target, dist = Teleport.nearestBreakablePart(hrp.Position, CONFIG.FarmRadius)
 
     if target then
-        -- Đứng yên để pet tự đánh; chỉ nhích khi ở quá xa breakable
+        Farmer._anchor = target.Position
+        STATE.breakInfo = string.format("%s @ %.0f", target.Name, dist or 0)
+
+        -- Đứng trong tầm pet đánh: chỉ nhích khi quá xa
         if dist and dist > CONFIG.FarmStandDistance then
-            pcall(function()
-                hrp.CFrame = CFrame.new(target.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
-            end)
-            STATE.breakables = STATE.breakables + 1
+            local goal = target.Position + Vector3.new(0, CONFIG.TeleportHeight, 0)
+            -- Đi tự nhiên trước (pet aggro + không bị coi là teleport)
+            local moved = false
+            if hum then
+                pcall(function()
+                    hum:MoveTo(target.Position)
+                    moved = true
+                end)
+            end
+            -- Nếu vẫn quá xa sau 1 nhịp -> dịch CFrame cho chắc
+            if not moved or dist > CONFIG.FarmStandDistance * 3 then
+                pcall(function() hrp.CFrame = CFrame.new(goal) end)
+            end
             STATE.action = "Farm @ " .. STATE.currentZoneName .. " (tới breakable)"
         else
+            -- Đứng yên, pet tự đánh
+            if hum then pcall(function() hum:MoveTo(hrp.Position) end) end
             STATE.action = "Farm @ " .. STATE.currentZoneName .. " (đứng đánh)"
         end
-        -- ghi nhớ điểm farm để quay lại nếu bị đẩy ra
-        Farmer._anchor = target.Position
+
+        -- Bổ trợ: nếu breakable có ClickDetector thì bấm luôn (một số vật phải click)
+        pcall(function()
+            local cd = target:FindFirstChildOfClass("ClickDetector")
+                or (target.Parent and target.Parent:FindFirstChildOfClass("ClickDetector"))
+            if cd then Interact.clickDetector(cd) end
+        end)
     else
-        -- Không thấy breakable: đứng yên tại anchor (không xoáy bay đi)
+        STATE.breakInfo = "không thấy"
         STATE.action = "Farm @ " .. STATE.currentZoneName .. " (chờ breakable)"
+        -- Không thấy breakable -> về anchor, hoặc tới giữa zone để quét lại
         if Farmer._anchor then
             local d = (hrp.Position - Farmer._anchor).Magnitude
             if d > 30 then
-                pcall(function()
-                    hrp.CFrame = CFrame.new(Farmer._anchor + Vector3.new(0, CONFIG.TeleportHeight, 0))
-                end)
+                pcall(function() hrp.CFrame = CFrame.new(Farmer._anchor + Vector3.new(0, CONFIG.TeleportHeight, 0)) end)
+            end
+        else
+            -- chưa có anchor: nhảy tới model zone hiện tại
+            local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
+            local part = model and ZoneFinder.getModelPart(model)
+            if part then
+                pcall(function() hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, CONFIG.TeleportHeight, 0)) end)
+                Farmer._anchor = part.Position
             end
         end
     end
@@ -2322,8 +2437,19 @@ local QuestEngine = {}
 
 local QUEST_WORDS = {
     "break","hatch","collect","use","earn","unlock","catch","find","defeat",
-    "open","spin","upgrade","fuse","trade","damage","coins","diamonds","quest",
+    "open","spin","upgrade","fuse","trade","damage","coins","diamonds",
+    "merge","combine","level","win","survive","buy","sell","pet","egg","chest",
 }
+
+-- Text kiểu "Rank 12" / "340 Stars" / "1.25M" KHÔNG phải quest -> loại
+local function looksLikeStatText(t)
+    local low = t:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if low:match("^rank%s*%d+$") then return true end
+    if low:match("^%d+%s*stars?$") then return true end
+    if low:match("^[%d,%.]+%s*[kmbt]?$") then return true end
+    if low:match("^%d+%s*/%s*%d+$") then return false end   -- "0/50" là quest
+    return false
+end
 
 function QuestEngine.readQuests()
     local texts, seen = {}, {}
@@ -2335,21 +2461,31 @@ function QuestEngine.readQuests()
                 pcall(function()
                     if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and gui.Text then
                         local raw = gui.Text
-                        if #raw >= 4 and #raw <= 90 and not isOwnGui(gui) then
-                            if Interact.isVisible(gui) then
-                                local t = raw:lower()
-                                -- quest thật thường có SỐ (vd "Break 100", "Hatch 5", "0/50")
-                                if t:find("%d") then
-                                    for _, w in ipairs(QUEST_WORDS) do
-                                        if t:find(w) then
-                                            local key = raw:gsub("%s+", " ")
-                                            if not seen[key] then
-                                                seen[key] = true
-                                                table.insert(texts, key)
-                                            end
-                                            return
-                                        end
-                                    end
+                        if #raw >= 4 and #raw <= 120 and not isOwnGui(gui) and not looksLikeStatText(raw) then
+                            local t = raw:lower()
+                            -- Quest thật luôn có SỐ (vd "Break 100", "Hatch 5", "0/50")
+                            local hasNum = t:find("%d") ~= nil
+                            local hitWord = nil
+                            for _, w in ipairs(QUEST_WORDS) do
+                                if t:find(w, 1, true) then hitWord = w; break end
+                            end
+                            -- Ưu tiên: có số + có động từ quest; hoặc nằm trong khung "quest"
+                            local inQuestPanel = false
+                            local o = gui
+                            for _ = 1, 5 do
+                                o = o and o.Parent
+                                if not o then break end
+                                local pn = tostring(o.Name):lower()
+                                if pn:find("quest", 1, true) or pn:find("rank", 1, true)
+                                    or pn:find("mission", 1, true) or pn:find("task", 1, true) then
+                                    inQuestPanel = true; break
+                                end
+                            end
+                            if (hasNum and hitWord) or (inQuestPanel and hasNum) then
+                                local key = raw:gsub("%s+", " ")
+                                if not seen[key] then
+                                    seen[key] = true
+                                    table.insert(texts, key)
                                 end
                             end
                         end
@@ -2358,15 +2494,43 @@ function QuestEngine.readQuests()
             end
         end
     end
-    -- Ưu tiên dòng có thanh tiến trình "x / y" (quest đang làm)
+    -- Ưu tiên dòng có thanh tiến trình "x / y" (quest đang làm), rồi dòng ngắn
     table.sort(texts, function(a, b)
-        local pa = a:find("%d+%s*/%s*%d+") and 1 or 0
-        local pb = b:find("%d+%s*/%s*%d+") and 1 or 0
+        local pa = a:find("%d+%s*/%s*%d+") and 2 or 0
+        local pb = b:find("%d+%s*/%s*%d+") and 2 or 0
         if pa ~= pb then return pa > pb end
         return #a < #b
     end)
     STATE.quests = texts
     return texts
+end
+
+-- Dò toàn bộ text nghi là quest (cho nút Test) — giúp khoá đúng khung quest
+function QuestEngine.probeQuestText()
+    local lines, seen = {}, {}
+    for _, root in ipairs(guiRoots()) do
+        pcall(function()
+            for _, gui in ipairs(root:GetDescendants()) do
+                if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and not isOwnGui(gui) then
+                    local raw = gui.Text
+                    if raw and #raw >= 4 and #raw <= 120 and raw:find("%d") then
+                        local o, chain = gui, {}
+                        for _ = 1, 4 do
+                            o = o and o.Parent
+                            if not o then break end
+                            table.insert(chain, o.Name)
+                        end
+                        local key = raw .. "|" .. table.concat(chain, "/")
+                        if not seen[key] then
+                            seen[key] = true
+                            table.insert(lines, string.format("%q  <-  %s", raw, table.concat(chain, "/")))
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    return lines
 end
 
 -- Mở menu Rank/Quest để đọc quest (nếu đang đóng)
@@ -2781,6 +2945,210 @@ end
 --============================================================================
 local Diagnostics = {}
 
+--============================================================================
+-- 16.5 CHỈ DÒ (không chạy full test) — để bấm 1 nút là copy được ngay
+--============================================================================
+function Diagnostics.probeOnly()
+    local L = {}
+    local function add(t) table.insert(L, t) end
+    local function sec(title) add(""); add("===== " .. title .. " =====") end
+
+    add("===== HN KAITUN RANK — DÒ DỮ LIỆU =====")
+    add("Place: " .. tostring(game.PlaceId) .. " | Player: " .. tostring(LocalPlayer.Name))
+
+    -- 1) HUD: coin / diamond / rank / star
+    sec("DÒ HUD (tiền tệ + rank)")
+    local hud, cand = DataReader.scanHud()
+    if hud then
+        for _, k in ipairs({ "coins", "diamonds", "rank", "stars" }) do
+            if hud[k] ~= nil then add(string.format("  %-9s = %s", k, tostring(hud[k]))) end
+        end
+    end
+    if cand and #cand > 0 then
+        for i = 1, math.min(#cand, 25) do add("  " .. cand[i]) end
+    else
+        add("  (không thấy label số nào khớp coin/diamond/rank/star)")
+    end
+
+    -- 2) TẤT CẢ label số trên HUD
+    sec("DÒ TẤT CẢ LABEL SỐ TRÊN HUD")
+    local allNums = DataReader.probeHudAll()
+    if #allNums > 0 then
+        for i = 1, math.min(#allNums, 40) do add("  " .. allNums[i]) end
+    else
+        add("  (không có label số nào — HUD có thể dùng ImageLabel/RichText)")
+    end
+
+    -- 3) BREAKABLE
+    sec("DÒ BREAKABLE (vật cần đập)")
+    local hrp = charHRP()
+    local myPos = hrp and hrp.Position
+    local cands, listed = {}, 0
+    pcall(function()
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if listed > 400 then break end
+            if d:IsA("BasePart") or d:IsA("Model") then
+                local sc = breakScore(d)
+                if sc >= 2 then
+                    local part = modelPart(d)
+                    if part then
+                        local dist = myPos and (part.Position - myPos).Magnitude or 0
+                        local attrs = {}
+                        for _, a in ipairs({ "Health", "MaxHealth", "Breakable", "BreakableType", "Damage" }) do
+                            local v = d:GetAttribute(a)
+                            if v ~= nil then table.insert(attrs, a .. "=" .. tostring(v)) end
+                        end
+                        table.insert(cands, { name = d.Name, cls = d.ClassName, dist = dist,
+                                              attrs = table.concat(attrs, ",") })
+                        listed = listed + 1
+                    end
+                end
+            end
+        end
+    end)
+    table.sort(cands, function(a, b) return a.dist < b.dist end)
+    for i = 1, math.min(#cands, 15) do
+        local c = cands[i]
+        add(string.format("  %s [%s] @ %.0f  {%s}", tostring(c.name), tostring(c.cls or "?"), c.dist, c.attrs))
+    end
+    if #cands == 0 then add("  (KHÔNG có vật nào có Health/tag Breakable)") end
+    local near, nd = nil, nil
+    if hrp then near, nd = Teleport.nearestBreakablePart(hrp.Position, 9999) end
+    add("  -> script đang nhắm: " .. (near and (tostring(near.Name) .. " @ " .. string.format("%.0f", nd or 0)) or "KHÔNG CÓ"))
+
+    -- 4) QUEST
+    sec("DÒ QUEST")
+    local qs = QuestEngine.readQuests()
+    if #qs > 0 then
+        for i = 1, math.min(#qs, 10) do add("  [quest] " .. qs[i]) end
+    else
+        add("  (chưa đọc được quest) — text nghi là quest:")
+        for i, line in ipairs(QuestEngine.probeQuestText()) do
+            if i > 30 then break end
+            add("  " .. line)
+        end
+    end
+
+    -- 5) ZONE
+    sec("DÒ ZONE")
+    local gz = DataReader.detectZoneFromGui()
+    if gz then
+        add(string.format("  khớp tên zone trên HUD: %s (zone %d, W%d)",
+            tostring(STATE.currentZoneName), gz.n, gz.w))
+    else
+        add("  (không thấy tên zone nào trong 279 tên trên HUD)")
+    end
+    add(string.format("  script đang coi: zone %d (%s) — W%d",
+        STATE.currentZone, tostring(STATE.currentZoneName), STATE.currentWorld))
+    if hrp then
+        add(string.format("  vị trí nhân vật: %.0f, %.0f, %.0f",
+            hrp.Position.X, hrp.Position.Y, hrp.Position.Z))
+    end
+    add("")
+    add("===== HẾT =====")
+    return table.concat(L, "\n")
+end
+
+-- Hiện panel có nút COPY to + text
+function Diagnostics.showCopy(text, titleText)
+    local old = PlayerGui:FindFirstChild("HN_COPY")
+    if old then old:Destroy() end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "HN_COPY"; sg.ResetOnSpawn = false; sg.DisplayOrder = 1100
+    sg.Parent = PlayerGui
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 600, 0, 440)
+    frame.Position = UDim2.new(0.5, -300, 0.5, -220)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 10); fc.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -160, 0, 32); title.Position = UDim2.new(0, 12, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Text = titleText or "📋 DÒ DỮ LIỆU"
+    title.Font = Enum.Font.GothamBold; title.TextColor3 = Color3.fromRGB(0, 200, 255)
+    title.TextSize = 14; title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    -- Nút COPY TO
+    local copyBtn = Instance.new("TextButton")
+    copyBtn.Size = UDim2.new(0, 110, 0, 28); copyBtn.Position = UDim2.new(1, -152, 0, 8)
+    copyBtn.BackgroundColor3 = Color3.fromRGB(60, 220, 120)
+    copyBtn.Text = "📋 COPY"
+    copyBtn.Font = Enum.Font.GothamBold; copyBtn.TextColor3 = Color3.fromRGB(10, 20, 14)
+    copyBtn.TextSize = 13; copyBtn.BorderSizePixel = 0
+    copyBtn.Parent = frame
+    local cb = Instance.new("UICorner"); cb.CornerRadius = UDim.new(0, 7); cb.Parent = copyBtn
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(0, 28, 0, 28); close.Position = UDim2.new(1, -36, 0, 8)
+    close.BackgroundColor3 = Color3.fromRGB(255, 80, 90); close.Text = "X"
+    close.Font = Enum.Font.GothamBold; close.TextColor3 = Color3.fromRGB(255, 255, 255)
+    close.BorderSizePixel = 0; close.Parent = frame
+    local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 6); cc.Parent = close
+    close.MouseButton1Click:Connect(function() sg:Destroy() end)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -24, 1, -92); scroll.Position = UDim2.new(0, 12, 0, 44)
+    scroll.BackgroundColor3 = Color3.fromRGB(26, 28, 38); scroll.BorderSizePixel = 0
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.ScrollBarThickness = 6; scroll.Parent = frame
+    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 8); sc.Parent = scroll
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -12, 0, 0); lbl.AutomaticSize = Enum.AutomaticSize.Y
+    lbl.BackgroundTransparency = 1; lbl.Font = Enum.Font.Code; lbl.TextSize = 12
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 230)
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top; lbl.TextWrapped = true
+    lbl.Text = text; lbl.Parent = scroll
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -24, 0, 24); status.Position = UDim2.new(0, 12, 1, -42)
+    status.BackgroundTransparency = 1; status.Font = Enum.Font.GothamMedium
+    status.TextColor3 = Color3.fromRGB(150, 150, 170); status.TextSize = 11
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Text = "Bấm 📋 COPY rồi dán (Ctrl+V) vào chat gửi mình."
+    status.Parent = frame
+
+    local function doCopy()
+        local ok = pcall(function() setclipboard(text) end)
+        if ok then
+            copyBtn.Text = "✅ ĐÃ COPY"
+            status.Text = "Đã copy! Giờ dán (Ctrl+V) vào chat gửi mình nhé."
+            status.TextColor3 = Color3.fromRGB(60, 220, 120)
+            notify("HN KAITUN RANK", "Đã copy dữ liệu dò vào clipboard.", 4)
+            task.delay(2, function()
+                if copyBtn.Parent then
+                    copyBtn.Text = "📋 COPY"
+                    status.Text = "Bấm 📋 COPY rồi dán (Ctrl+V) vào chat gửi mình."
+                    status.TextColor3 = Color3.fromRGB(150, 150, 170)
+                end
+            end)
+        else
+            copyBtn.Text = "❌ LỖI"
+            status.Text = "Executor không cho setclipboard — bạn bôi đen text bên trên để copy."
+            status.TextColor3 = Color3.fromRGB(255, 80, 90)
+        end
+    end
+    copyBtn.MouseButton1Click:Connect(doCopy)
+    -- tự copy luôn 1 lần cho tiện
+    pcall(function() setclipboard(text) end)
+    return sg
+end
+
+-- Nút 📋 Dò: chỉ dò, hiện panel có nút copy
+function Diagnostics.showProbe()
+    local text = Diagnostics.probeOnly()
+    pcall(function() setclipboard(text) end)
+    print(text)
+    Diagnostics.showCopy(text, "📋 DÒ DỮ LIỆU (đã copy)")
+    notify("HN KAITUN RANK", "Đã dò xong — bấm COPY nếu cần copy lại.", 5)
+end
+
 function Diagnostics.run()
     local L = {}
     local function add(s) table.insert(L, s) end
@@ -2882,9 +3250,63 @@ function Diagnostics.run()
     mark(brkPart ~= nil, "Breakable tìm thấy",
         brkPart and (tostring(brkPart.Name) .. " @ " .. string.format("%.0f", brkDist or 0) .. " studs") or "0")
 
+    -- 4b) Liệt kê breakable thật (kèm Attribute) để khoá đúng vật cần đập
+    add("--- Dò Breakable (gửi phần này cho dev) ---")
+    local listed = 0
+    pcall(function()
+        local hrp2 = charHRP()
+        local myPos = hrp2 and hrp2.Position
+        local cands = {}
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if listed > 300 then break end
+            if d:IsA("BasePart") or d:IsA("Model") then
+                local sc = breakScore(d)
+                if sc >= 2 then
+                    local part = modelPart(d)
+                    if part then
+                        local dist = myPos and (part.Position - myPos).Magnitude or 0
+                        local attrs = {}
+                        for _, a in ipairs({ "Health", "MaxHealth", "Breakable", "BreakableType", "Damage" }) do
+                            local v = d:GetAttribute(a)
+                            if v ~= nil then table.insert(attrs, a .. "=" .. tostring(v)) end
+                        end
+                        table.insert(cands, { name = d.Name, dist = dist, attrs = table.concat(attrs, ",") })
+                        listed = listed + 1
+                    end
+                end
+            end
+        end
+        table.sort(cands, function(a, b) return a.dist < b.dist end)
+        for i = 1, math.min(#cands, 12) do
+            local c = cands[i]
+            add(string.format("  %s  @ %.0f  [%s]", tostring(c.name), c.dist, c.attrs))
+        end
+        if #cands == 0 then add("  (không có vật nào có Health/tag Breakable)") end
+    end)
+
+    -- 4c) Quest đọc được
+    local qs = QuestEngine.readQuests()
+    add("--- Dò Quest (gửi phần này cho dev) ---")
+    if #qs > 0 then
+        for i = 1, math.min(#qs, 8) do add("  [quest] " .. qs[i]) end
+    else
+        add("  (chưa đọc được quest — liệt kê text nghi là quest bên dưới)")
+        for i, line in ipairs(QuestEngine.probeQuestText()) do
+            if i > 25 then break end
+            add("  " .. line)
+        end
+    end
+
     -- 5) Zone hiện tại đọc được
     local z = DataReader.detectCurrentZone()
     mark(z ~= nil and z > 0, "Zone hiện tại", tostring(z) .. " (" .. tostring(STATE.currentZoneName) .. ")")
+    local gz = DataReader.detectZoneFromGui()
+    add("--- Dò Zone từ HUD ---")
+    if gz then
+        add(string.format("  khớp tên zone: %s (zone %d, W%d)", tostring(STATE.currentZoneName), gz.n, gz.w))
+    else
+        add("  (không thấy tên zone nào trong 279 tên trên HUD — dùng toạ độ)")
+    end
 
     add("---------------------------------")
     add(string.format("KẾT QUẢ: %d OK / %d FAIL", okCount, failCount))
@@ -2922,6 +3344,22 @@ function Diagnostics.run()
     close.TextColor3 = Color3.fromRGB(255,255,255); close.BorderSizePixel = 0; close.Parent = frame
     local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 6); cc.Parent = close
     close.MouseButton1Click:Connect(function() sg:Destroy() end)
+
+    local testCopy = Instance.new("TextButton")
+    testCopy.Size = UDim2.new(0, 96, 0, 24); testCopy.Position = UDim2.new(1, -140, 0, 8)
+    testCopy.BackgroundColor3 = Color3.fromRGB(60, 220, 120)
+    testCopy.Text = "📋 COPY"
+    testCopy.Font = Enum.Font.GothamBold; testCopy.TextColor3 = Color3.fromRGB(10, 20, 14)
+    testCopy.TextSize = 12; testCopy.BorderSizePixel = 0; testCopy.Parent = frame
+    local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 6); tc.Parent = testCopy
+    testCopy.MouseButton1Click:Connect(function()
+        local ok = pcall(function() setclipboard(text) end)
+        testCopy.Text = ok and "✅ ĐÃ COPY" or "❌ LỖI"
+        task.delay(2, function()
+            if testCopy.Parent then testCopy.Text = "📋 COPY" end
+        end)
+    end)
+
     local scroll = Instance.new("ScrollingFrame")
     scroll.Size = UDim2.new(1, -24, 1, -50); scroll.Position = UDim2.new(0, 12, 0, 42)
     scroll.BackgroundColor3 = Color3.fromRGB(26, 28, 38); scroll.BorderSizePixel = 0
@@ -3264,6 +3702,24 @@ function GUI.build()
         pcall(Diagnostics.run)
     end)
 
+    -- Nút 📋 Dò: chỉ dò Quest/Breakable/HUD/Zone + panel có nút COPY
+    local probeBtn = Instance.new("TextButton")
+    probeBtn.Size = UDim2.new(1, 0, 0, 26)
+    probeBtn.LayoutOrder = 202
+    probeBtn.BackgroundColor3 = COLORS.panel2
+    probeBtn.Text = "📋 Dò + Copy"
+    probeBtn.TextTruncate = Enum.TextTruncate.AtEnd
+    probeBtn.Font = Enum.Font.GothamMedium
+    probeBtn.TextColor3 = COLORS.accent2
+    probeBtn.TextSize = 12
+    probeBtn.BorderSizePixel = 0
+    probeBtn.AutoButtonColor = false
+    probeBtn.Parent = grid
+    corner(probeBtn, 7)
+    probeBtn.MouseButton1Click:Connect(function()
+        pcall(Diagnostics.showProbe)
+    end)
+
     -- Minimize / close logic
     local minimized = false
     minBtn.MouseButton1Click:Connect(function()
@@ -3294,7 +3750,9 @@ function GUI.update()
         STATE.currentZoneName = zsync.name
     end
     statLabels.zone.Text = string.format("W%d • %s", STATE.currentWorld, STATE.currentZoneName)
-    statLabels.action.Text = STATE.action
+    statLabels.action.Text = (STATE.breakInfo and STATE.breakInfo ~= "")
+        and (tostring(STATE.action) .. " • " .. tostring(STATE.breakInfo))
+        or tostring(STATE.action)
     statLabels.quest.Text = STATE.questText or "Đang đọc quest..."
     statLabels.rank.Text = string.format("%d • %s", STATE.rank, STATE.rankTitle)
     statLabels.coins.Text = fmtNum(STATE.coins)

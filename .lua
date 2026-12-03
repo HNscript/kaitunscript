@@ -494,6 +494,8 @@ local STATE = {
     lastUseItem  = 0,
     lastAntiAFK  = 0,
     quests       = {},          -- danh sách quest đang active
+    questText    = "Đang đọc quest...",
+    forceHatch   = false,       -- quest yêu cầu hatch
     lagOptimized = false,
 }
 
@@ -614,9 +616,24 @@ function DataReader.getCurrency()
 end
 
 -- Đọc state thật từ Network.Get Stats (RemoteFunction) — trả về bảng stats nếu có
+-- Thử nhiều dạng tham số vì server có thể yêu cầu Player / userId / không tham số.
 function DataReader.getRemoteStats()
-    local ok, res = Net.invoke("Get Stats")
-    if ok and type(res) == "table" then return res end
+    if DataReader._lastStats and now() - (DataReader._lastStatsAt or 0) < 3 then
+        return DataReader._lastStats
+    end
+    local forms = {
+        {},
+        {LocalPlayer},
+        {LocalPlayer.UserId},
+    }
+    for _, args in ipairs(forms) do
+        local ok, res = Net.invoke("Get Stats", table.unpack(args))
+        if ok and type(res) == "table" then
+            DataReader._lastStats = res
+            DataReader._lastStatsAt = now()
+            return res
+        end
+    end
     return nil
 end
 
@@ -811,23 +828,59 @@ local function isOwnGui(o)
     return false
 end
 
--- Tìm tất cả button có text/name khớp pattern (string.find, lower-case)
-function Interact.findButtons(pattern, onlyVisible)
-    local list = {}
+-- Lấy danh sách GUI root để quét: PlayerGui + CoreGui (nếu executor cho phép)
+local function guiRoots()
+    local roots = {PlayerGui}
     pcall(function()
-        for _, o in ipairs(PlayerGui:GetDescendants()) do
-            if Interact.isButton(o) and not isOwnGui(o) then
-                local rawTxt = o.Text
-                if rawTxt == nil or rawTxt == "" then rawTxt = o.Name end
-                local txt = tostring(rawTxt or ""):lower()
-                if (not pattern) or txt:find(pattern) then
-                    if (not onlyVisible) or Interact.isVisible(o) then
-                        table.insert(list, o)
-                    end
-                end
-            end
+        local cg = game:GetService("CoreGui")
+        if cg then table.insert(roots, cg) end
+    end)
+    pcall(function()
+        if type(gethui) == "function" then
+            local h = gethui()
+            if h then table.insert(roots, h) end
         end
     end)
+    return roots
+end
+
+-- Cache danh sách tất cả button (quét nặng nên chỉ làm mỗi 1.5s)
+local _btnAllCache, _btnAllAt = nil, 0
+local function allButtonsCached()
+    if _btnAllCache and now() - _btnAllAt < 1.5 then return _btnAllCache end
+    local list = {}
+    for _, root in ipairs(guiRoots()) do
+        local desc
+        local ok = pcall(function() desc = root:GetDescendants() end)
+        if ok and desc then
+            for _, o in ipairs(desc) do
+                pcall(function()
+                    if Interact.isButton(o) and not isOwnGui(o) then
+                        local rawTxt = o.Text
+                        if rawTxt == nil or rawTxt == "" then rawTxt = o.Name end
+                        table.insert(list, { obj = o, txt = tostring(rawTxt or ""):lower() })
+                    end
+                end)
+            end
+        end
+    end
+    _btnAllCache, _btnAllAt = list, now()
+    return list
+end
+
+-- Tìm tất cả button có text/name khớp pattern (string.find, lower-case)
+-- MỖI object được pcall riêng -> 1 object lỗi KHÔNG làm hỏng cả lần quét.
+function Interact.findButtons(pattern, onlyVisible)
+    local list = {}
+    for _, e in ipairs(allButtonsCached()) do
+        pcall(function()
+            if (not pattern) or e.txt:find(pattern) then
+                if (not onlyVisible) or Interact.isVisible(e.obj) then
+                    table.insert(list, e.obj)
+                end
+            end
+        end)
+    end
     return list
 end
 
@@ -891,13 +944,17 @@ function Interact.allPrompts(force)
         if #alive > 0 then return alive end
     end
     local list = {}
-    pcall(function()
-        for _, d in ipairs(Workspace:GetDescendants()) do
-            if d:IsA("ProximityPrompt") and d.Enabled ~= false then
-                table.insert(list, d)
-            end
+    local desc
+    local ok = pcall(function() desc = Workspace:GetDescendants() end)
+    if ok and desc then
+        for _, d in ipairs(desc) do
+            pcall(function()
+                if d:IsA("ProximityPrompt") and d.Enabled ~= false then
+                    table.insert(list, d)
+                end
+            end)
         end
-    end)
+    end
     _promptCache, _promptCacheAt = list, now()
     return list
 end
@@ -1461,6 +1518,7 @@ end
 local Hatcher = {}
 
 function Hatcher.needsHatch()
+    if STATE.forceHatch then return true end   -- quest yêu cầu hatch -> luôn hatch
     if not CONFIG.HatchOnlyIfMissing then return true end
     local petCount = 0
     pcall(function()
@@ -1546,22 +1604,50 @@ end
 --============================================================================
 local QuestEngine = {}
 
+local QUEST_WORDS = {
+    "break","hatch","collect","use","earn","unlock","catch","find","defeat",
+    "open","spin","upgrade","fuse","trade","damage","coins","diamonds","quest",
+}
+
 function QuestEngine.readQuests()
     local texts = {}
-    pcall(function()
-        for _, gui in ipairs(PlayerGui:GetDescendants()) do
-            if gui:IsA("TextLabel") and gui.Visible and gui.Text and #gui.Text > 6 then
-                local t = gui.Text:lower()
-                if t:find("break") or t:find("hatch") or t:find("collect")
-                   or t:find("use") or t:find("earn") or t:find("unlock")
-                   or t:find("catch") or t:find("find") or t:find("defeat") then
-                    table.insert(texts, gui.Text)
-                end
+    for _, root in ipairs(guiRoots()) do
+        local desc
+        local ok = pcall(function() desc = root:GetDescendants() end)
+        if ok and desc then
+            for _, gui in ipairs(desc) do
+                pcall(function()
+                    if gui:IsA("TextLabel") and gui.Text and #gui.Text > 6 then
+                        if Interact.isVisible(gui) and not isOwnGui(gui) then
+                            local t = gui.Text:lower()
+                            -- quest thật thường có SỐ (vd "Break 100", "Hatch 5")
+                            local hasNum = t:find("%d") ~= nil
+                            if hasNum then
+                                for _, w in ipairs(QUEST_WORDS) do
+                                    if t:find(w) then
+                                        table.insert(texts, gui.Text)
+                                        return
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
             end
         end
-    end)
+    end
     STATE.quests = texts
     return texts
+end
+
+-- Mở menu Rank/Quest để đọc quest (nếu đang đóng)
+function QuestEngine.openRankMenu()
+    if QuestEngine._lastOpen and now() - QuestEngine._lastOpen < 5 then return end
+    QuestEngine._lastOpen = now()
+    -- thử bấm các nút/tab có thể mở bảng rank
+    Interact.clickText("rank", true)
+    Interact.clickText("quest", true)
+    Interact.clickText("rewards", true)
 end
 
 function QuestEngine.analyze(quests)
@@ -1584,30 +1670,76 @@ end
 
 function QuestEngine.tick()
     if not CONFIG.AutoRank then return end
-    local quests = QuestEngine.readQuests()
+
+    -- 1) Đọc quest (cache 2s để không lag với GUI lớn)
+    local quests
+    if QuestEngine._lastRead and now() - QuestEngine._lastRead < 2 then
+        quests = STATE.quests
+    else
+        QuestEngine._lastRead = now()
+        quests = QuestEngine.readQuests()
+        if #quests == 0 then QuestEngine.openRankMenu() end
+    end
+
+    -- 2) Hiển thị quest hiện tại lên GUI
+    if #quests > 0 then
+        STATE.questText = tostring(quests[1]):sub(1, 45)
+    else
+        STATE.questText = "Không đọc được quest — vẫn farm/hatch/claim"
+    end
+
+    -- 3) Phân tích quest -> nhu cầu hành động
     local need = QuestEngine.analyze(quests)
 
-    if need.farm then Farmer.tick() end
-    if need.hatch then Hatcher.tick() end
+    -- 4) LUÔN farm (đa số quest là break/collect/earn). Main loop cũng gọi Farmer,
+    --    ở đây gọi thêm để chắc chắn có tiến độ kể cả khi quest đọc lỗi.
+    if need.farm or #quests == 0 then
+        pcall(Farmer.tick)
+    end
+
+    -- 5) Hatch: bật cờ ép hatch nếu quest cần, rồi gọi Hatcher
+    STATE.forceHatch = need.hatch
+    if need.hatch then pcall(Hatcher.tick) end
+    -- Nếu KHÔNG đọc được quest, cứ 20s ép hatch 1 lần để quest hatch vẫn tiến
+    if #quests == 0 and CONFIG.AutoHatch then
+        if now() - (STATE.lastForceHatch or 0) > 20 then
+            STATE.lastForceHatch = now()
+            STATE.forceHatch = true
+            pcall(Hatcher.tick)
+            STATE.forceHatch = false
+        end
+    end
+
+    -- 6) Dùng item: bật cờ + gọi ItemUser thật
     if need.usePotion then CONFIG.AutoUsePotion = true end
     if need.useFruit  then CONFIG.AutoUseFruit  = true end
     if need.useFlag   then CONFIG.AutoUseFlag   = true end
     if need.useBoost  then CONFIG.AutoUseBoost  = true end
+    if need.usePotion or need.useFruit or need.useFlag or need.useBoost then
+        pcall(ItemUser.tick)
+    end
 
+    -- 7) Mở khoá area nếu quest cần
     if need.buy and CONFIG.AutoBuyArea then
         if now() - STATE.lastBuyAttempt > 8 then
             STATE.lastBuyAttempt = now()
-            AreaBuyer.buyNext()
+            pcall(AreaBuyer.buyNext)
         end
     end
 
+    -- 8) Nhận thưởng rank (Ranks_ClaimAll) — tự động khi quest xong
     if CONFIG.AutoClaimRankReward then
-        QuestEngine.claimRankRewards()
+        pcall(QuestEngine.claimRankRewards)
+    end
+
+    -- 9) Cập nhật mô tả hành động
+    if #quests > 0 then
+        STATE.action = "Làm quest: " .. tostring(quests[1]):sub(1, 36)
     end
 end
 
 function QuestEngine.claimRankRewards()
-    if QuestEngine._lastClaim and now() - QuestEngine._lastClaim < 20 then return end
+    if QuestEngine._lastClaim and now() - QuestEngine._lastClaim < 10 then return end
     QuestEngine._lastClaim = now()
 
     -- 1) REMOTE THẬT: Network.Ranks_ClaimAll (RemoteEvent) - nhận tất cả
@@ -1901,8 +2033,17 @@ function Diagnostics.run()
     -- 4) GUI / prompt / breakable hiện có
     local guiDesc = 0
     pcall(function() guiDesc = #PlayerGui:GetDescendants() end)
-    local btnCount = #Interact.findButtons(".", false)
-    mark(btnCount > 0, "Nút GUI tìm thấy", btnCount .. " (PlayerGui có " .. guiDesc .. " object)")
+    local btns = Interact.findButtons(".", false)
+    local btnCount = #btns
+    local sample = {}
+    for i = 1, math.min(6, btnCount) do
+        local b = btns[i]
+        local t = (b.Text ~= nil and b.Text ~= "") and b.Text or b.Name
+        table.insert(sample, tostring(t))
+    end
+    mark(btnCount > 0, "Nút GUI tìm thấy",
+        btnCount .. " (PlayerGui có " .. guiDesc .. " object)" ..
+        (btnCount > 0 and (" [" .. table.concat(sample, ", ") .. "]") or ""))
     local prompts = Interact.allPrompts(true)
     mark(#prompts > 0, "ProximityPrompt tìm thấy", #prompts)
     -- breakable: dùng đúng bộ quét sâu của script
@@ -2150,6 +2291,7 @@ function GUI.build()
     addStatRow("uptime",  "⏱  Uptime",        COLORS.accent)
     addStatRow("zone",    "🗺  Zone Farm",     COLORS.text)
     addStatRow("action",  "⚡ Đang làm gì",     COLORS.green)
+    addStatRow("quest",   "📜 Quest hiện tại",  COLORS.accent)
     addStatRow("rank",    "🏆 Rank",           COLORS.accent2)
     addStatRow("coins",   "💰 Coins",          COLORS.accent2)
     addStatRow("diamonds","💎 Diamonds",       COLORS.accent)
@@ -2283,6 +2425,7 @@ function GUI.update()
     statLabels.uptime.Text = fmtUptime(up)
     statLabels.zone.Text = string.format("W%d • %s", STATE.currentWorld, STATE.currentZoneName)
     statLabels.action.Text = STATE.action
+    statLabels.quest.Text = STATE.questText or "Đang đọc quest..."
     statLabels.rank.Text = string.format("%d • %s", STATE.rank, STATE.rankTitle)
     statLabels.coins.Text = fmtNum(STATE.coins)
     statLabels.diamonds.Text = fmtNum(STATE.diamonds)

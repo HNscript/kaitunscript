@@ -1759,6 +1759,121 @@ function Inspector.show()
 end
 
 --============================================================================
+-- 17.6 DIAGNOSTICS — kiểm tra nhanh script có "ăn" trên PS99 thật không
+--============================================================================
+local Diagnostics = {}
+
+function Diagnostics.run()
+    local L = {}
+    local function add(s) table.insert(L, s) end
+    local okCount, failCount = 0, 0
+    local function mark(cond, label, extra)
+        if cond then okCount = okCount + 1 else failCount = failCount + 1 end
+        add(string.format("[%s] %s%s", cond and "OK " or "FAIL", label, extra and ("  -> " .. tostring(extra)) or ""))
+    end
+
+    add("===== HN KAITUN RANK — TEST =====")
+    add("Place: " .. tostring(game.PlaceId) .. " | Player: " .. LocalPlayer.Name)
+
+    -- 1) Container Network
+    local root = netRoot()
+    mark(root ~= nil, "ReplicatedStorage.Network tồn tại", root and root.Name or "KHÔNG THẤY")
+
+    -- 2) Các remote thật cần thiết
+    local needRemotes = {
+        "Zones_RequestPurchase", "InstanceZones_RequestPurchase",
+        "Ranks_ClaimReward", "Ranks_ClaimAll", "Get Stats", "Map_GetReplicatedState",
+    }
+    for _, nm in ipairs(needRemotes) do
+        local r = Net.get(nm)
+        mark(r ~= nil, "Remote '" .. nm .. "'", r and (r.ClassName or r.Name) or "KHÔNG THẤY")
+    end
+
+    -- 3) Get Stats thật sự trả về gì?
+    local st = DataReader.getRemoteStats()
+    if st then
+        local parts = {}
+        for k, v in pairs(st) do
+            if type(v) ~= "table" then table.insert(parts, tostring(k) .. "=" .. tostring(v)) end
+        end
+        mark(true, "Get Stats trả về dữ liệu", table.concat(parts, ", "))
+    else
+        mark(false, "Get Stats trả về dữ liệu", "nil (có thể cần đứng trong game world)")
+    end
+
+    -- 4) GUI / prompt / breakable hiện có
+    local btnCount = #Interact.findButtons(".", false)
+    mark(btnCount > 0, "Nút GUI tìm thấy", btnCount)
+    local prompts = Interact.allPrompts(true)
+    mark(#prompts > 0, "ProximityPrompt tìm thấy", #prompts)
+    local brk = 0
+    pcall(function()
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("BasePart") and (d:GetAttribute("Health") or d:GetAttribute("Breakable")) then
+                brk = brk + 1
+            end
+        end
+    end)
+    mark(brk > 0, "Breakable (Health/Breakable) tìm thấy", brk)
+
+    -- 5) Zone hiện tại đọc được
+    local z = DataReader.detectCurrentZone()
+    mark(z ~= nil and z > 0, "Zone hiện tại", tostring(z) .. " (" .. tostring(STATE.currentZoneName) .. ")")
+
+    add("---------------------------------")
+    add(string.format("KẾT QUẢ: %d OK / %d FAIL", okCount, failCount))
+    if failCount == 0 then
+        add("=> Cấu trúc khớp! Script sẽ chạy được trên PS99 thật.")
+    else
+        add("=> Có mục FAIL: game có thể đổi tên/khác server. Bấm 🔍 Inspector gửi lại để mình khoá chính xác.")
+    end
+
+    local text = table.concat(L, "\n")
+    print(text)
+    pcall(function() setclipboard(text) end)
+
+    -- hiện bảng kết quả
+    local old = PlayerGui:FindFirstChild("HN_TEST")
+    if old then old:Destroy() end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "HN_TEST"; sg.ResetOnSpawn = false; sg.DisplayOrder = 1000
+    sg.Parent = PlayerGui
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 560, 0, 400)
+    frame.Position = UDim2.new(0.5, -280, 0.5, -200)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 10); fc.Parent = frame
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -50, 0, 32); title.Position = UDim2.new(0, 12, 0, 6)
+    title.BackgroundTransparency = 1; title.Text = "🧪 TEST KẾT QUẢ — đã copy clipboard"
+    title.Font = Enum.Font.GothamBold; title.TextColor3 = Color3.fromRGB(0,200,255); title.TextSize = 14
+    title.TextXAlignment = Enum.TextXAlignment.Left; title.Parent = frame
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(0, 28, 0, 28); close.Position = UDim2.new(1, -36, 0, 6)
+    close.BackgroundColor3 = Color3.fromRGB(255,80,90); close.Text = "X"; close.Font = Enum.Font.GothamBold
+    close.TextColor3 = Color3.fromRGB(255,255,255); close.BorderSizePixel = 0; close.Parent = frame
+    local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 6); cc.Parent = close
+    close.MouseButton1Click:Connect(function() sg:Destroy() end)
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -24, 1, -50); scroll.Position = UDim2.new(0, 12, 0, 42)
+    scroll.BackgroundColor3 = Color3.fromRGB(26, 28, 38); scroll.BorderSizePixel = 0
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; scroll.CanvasSize = UDim2.new(0,0,0,0)
+    scroll.ScrollBarThickness = 6; scroll.Parent = frame
+    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 8); sc.Parent = scroll
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -12, 0, 0); lbl.AutomaticSize = Enum.AutomaticSize.Y
+    lbl.BackgroundTransparency = 1; lbl.Font = Enum.Font.Code; lbl.TextSize = 12
+    lbl.TextColor3 = Color3.fromRGB(220,220,230); lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top; lbl.TextWrapped = true
+    lbl.Text = text; lbl.Parent = scroll
+
+    notify("HN KAITUN RANK", string.format("Test xong: %d OK / %d FAIL", okCount, failCount), 6)
+    return okCount, failCount
+end
+
+--============================================================================
 -- 17. GIAO DIỆN (GUI) - hiển thị stat & điều khiển
 --============================================================================
 local GUI = {}
@@ -2027,6 +2142,23 @@ function GUI.build()
     corner(inspectBtn, 7)
     inspectBtn.MouseButton1Click:Connect(function()
         pcall(Inspector.show)
+    end)
+
+    -- Nút Test: kiểm tra nhanh script có "ăn" trên PS99 thật không
+    local testBtn = Instance.new("TextButton")
+    testBtn.Size = UDim2.new(1, 0, 0, 30)
+    testBtn.Position = UDim2.new(0, 0, 0, 0)
+    testBtn.BackgroundColor3 = COLORS.panel2
+    testBtn.Text = "🧪 Test (kiểm tra remote thật)"
+    testBtn.Font = Enum.Font.GothamMedium
+    testBtn.TextColor3 = COLORS.green
+    testBtn.TextSize = 12
+    testBtn.BorderSizePixel = 0
+    testBtn.AutoButtonColor = false
+    testBtn.Parent = grid
+    corner(testBtn, 7)
+    testBtn.MouseButton1Click:Connect(function()
+        pcall(Diagnostics.run)
     end)
 
     -- Minimize / close logic

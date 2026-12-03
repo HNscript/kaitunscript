@@ -122,8 +122,10 @@ end
 --============================================================================
 local CONFIG = {
     -- Tiến trình
+    FarmAllWorlds       = false,  -- false = farm 1 lượt W1->W2->W3->W4 rồi DỪNG ở map cuối W4 farm rank
+    W4FarmLastMap       = true,   -- khi vào W4 -> nhảy tới map cuối (Hollow Veil Castle) và farm rank tại đó
     StartWorld          = 1,      -- Bắt đầu từ world nào
-    EndWorld            = 4,      -- Kết thúc ở world nào
+    EndWorld            = 4,      -- Kết thúc ở world nào (đặt = StartWorld nếu chỉ farm 1 world)
     AutoRank            = true,   -- Tự làm quest rank
     AutoFarm            = true,   -- Tự farm breakables
     AutoTeleport        = true,   -- Tự teleport sang zone/area kế
@@ -140,7 +142,7 @@ local CONFIG = {
     -- Tốc độ vòng lặp (giây)
     FarmInterval        = 0.35,
     QuestInterval       = 1.0,
-    HatchInterval       = 0.6,
+    HatchInterval       = 2.0,
     UseItemInterval     = 2.5,
 
     -- Hatch
@@ -155,6 +157,7 @@ local CONFIG = {
     WalkToBreakable     = true,   -- đi tới breakable gần nhất
     FarmRadius          = 150,    -- bán kính tìm breakable quanh nhân vật
     FarmStandDistance   = 18,     -- đứng yên nếu cách breakable <= khoảng này (để pet đánh)
+    ZoneAdvanceInterval = 120,    -- farm 1 zone bao lâu thì sang zone kế (giây); 0 = chỉ sang khi hết breakable
 
     -- Debug
     Verbose             = false,
@@ -477,8 +480,12 @@ local STATE = {
     running      = false,
     startTime    = os.time(),
     currentWorld = CONFIG.StartWorld,
-    currentZone  = 1,           -- số thứ tự zone (1..279)
-    currentZoneName = "Spawn",
+    zoneEnteredAt = 0,          -- lúc vào zone hiện tại (để biết khi nào nên sang zone kế)
+    reachedEnd   = false,       -- đã tới map cuối W4 -> chỉ farm rank tại chỗ
+    currentZone  = (Worlds[CONFIG.StartWorld] and Worlds[CONFIG.StartWorld][1])
+                    and Worlds[CONFIG.StartWorld][1].n or 1,   -- số thứ tự zone (1..279)
+    currentZoneName = (Worlds[CONFIG.StartWorld] and Worlds[CONFIG.StartWorld][1])
+                    and Worlds[CONFIG.StartWorld][1].name or "Spawn",
     action       = "Đang khởi động...",
     rank         = 0,
     rankTitle    = "?",
@@ -695,6 +702,28 @@ function DataReader.detectCurrentZone()
             end
         end
     end)
+    -- Không khớp world hiện tại -> thử dò sang các world khác (vd acc đang đứng sẵn ở W4)
+    if bestDist >= 400 then
+        pcall(function()
+            for w = 1, 4 do
+                if w ~= STATE.currentWorld then
+                    for _, z in ipairs(getWorldZones(w)) do
+                        local model = ZoneFinder.findZoneModel(z.name)
+                        if model then
+                            local part = ZoneFinder.getModelPart(model)
+                            if part then
+                                local d = (part.Position - pos).Magnitude
+                                if d < bestDist then
+                                    bestDist = d; best = z.n; STATE.currentWorld = w
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
     if bestDist < 400 then
         STATE.currentZone = best
         local _, zd = findZoneByNumber(best)
@@ -1098,6 +1127,7 @@ function Teleport.toZone(zoneNum)
     STATE.currentWorld = w
     STATE.currentZone = zoneNum
     STATE.currentZoneName = zd.name
+    STATE.zoneEnteredAt = now()
 
     if teleportByModel(zd) then
         STATE.action = string.format("Teleport → W%d %s", w, zd.name)
@@ -1115,6 +1145,119 @@ function Teleport.toZone(zoneNum)
         return true
     end
     STATE.action = "Không teleport được tới " .. zd.name
+    return false
+end
+
+--============================================================================
+-- 9.5 TELEPORT SANG WORLD KHÁC (W1 -> W2 -> W3 -> W4)
+--============================================================================
+local WORLD_NAMES = {
+    [1] = { "world 1", "world1", "w1", "spawn world" },
+    [2] = { "world 2", "world2", "w2" },
+    [3] = { "world 3", "world3", "w3" },
+    [4] = { "world 4", "world4", "w4" },
+}
+
+-- 1) Bấm menu Worlds của game rồi chọn world
+local function worldByGUI(w)
+    local pats = WORLD_NAMES[w] or {}
+    -- mở menu worlds / teleport
+    Interact.clickText("^worlds?$", true)
+    task.wait(0.15)
+    Interact.clickText("teleport", true)
+    task.wait(0.15)
+    for _, pat in ipairs(pats) do
+        if Interact.clickText(pat, true) then return true end
+    end
+    return false
+end
+
+-- 2) Prompt cổng dịch chuyển (portal) có chữ world
+local function worldByPrompt(w)
+    local pats = WORLD_NAMES[w] or {}
+    for _, p in ipairs(Interact.allPrompts()) do
+        local txt = Interact.promptText(p)
+        for _, pat in ipairs(pats) do
+            if txt:find(pat) then
+                if Interact.distToPrompt(p) > (p.MaxActivationDistance or 10) then
+                    Interact.moveToPrompt(p)
+                end
+                if Interact.firePrompt(p) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- 3) Remote travel/world
+local function worldByRemote(w)
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if (nm:find("travel") or nm:find("world") or nm:find("teleport"))
+                    and not nm:find("trading") and not nm:find("plaza") then
+                    pcall(function()
+                        if d:IsA("RemoteEvent") then
+                            d:FireServer(w)
+                            d:FireServer("World " .. w)
+                        else
+                            d:InvokeServer(w)
+                        end
+                        fired = true
+                    end)
+                end
+            end
+        end
+    end)
+    return fired
+end
+
+-- 4) Model của zone đầu tiên thuộc world đó (nếu server đã load sẵn)
+local function worldByModel(w)
+    local list = getWorldZones(w)
+    if not list[1] then return false end
+    local model = ZoneFinder.findZoneModel(list[1].name)
+    local part = model and ZoneFinder.getModelPart(model)
+    local hrp = charHRP()
+    if part and hrp then
+        pcall(function()
+            hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
+        end)
+        return true
+    end
+    return false
+end
+
+function Teleport.toWorld(w)
+    w = tonumber(w)
+    if not w or w < 1 or w > 4 then return false end
+    local list = getWorldZones(w)
+    if #list == 0 then return false end
+
+    STATE.currentWorld = w
+    STATE.currentZone = list[1].n
+    STATE.currentZoneName = list[1].name
+    CONFIG.StartWorld = w
+
+    if worldByModel(w) then
+        STATE.action = "Sang World " .. w .. " (model)"
+        return true
+    end
+    if worldByGUI(w) then
+        STATE.action = "Sang World " .. w .. " (menu)"
+        return true
+    end
+    if worldByPrompt(w) then
+        STATE.action = "Sang World " .. w .. " (portal)"
+        return true
+    end
+    if worldByRemote(w) then
+        STATE.action = "Sang World " .. w .. " (remote)"
+        return true
+    end
+    STATE.action = "Không tới được World " .. w .. " (cần mở khoá trong game)"
     return false
 end
 
@@ -1271,10 +1414,18 @@ end
 --============================================================================
 local AreaBuyer = {}
 
+AreaBuyer._failAt = {}   -- [zoneNum] = thời điểm mua thất bại (tránh spam khi zone đã mở sẵn)
+
 function AreaBuyer.buyNext()
     local nextNum = STATE.currentZone + 1
     local w, zd = findZoneByNumber(nextNum)
     if not zd then return false end
+
+    -- Zone này vừa mua thất bại < 90s -> gần như chắc chắn đã mở sẵn (acc full map)
+    -- => bỏ qua bước mua, chỉ cần teleport sang.
+    if AreaBuyer._failAt[nextNum] and now() - AreaBuyer._failAt[nextNum] < 90 then
+        return false
+    end
 
     -- 0) REMOTE THẬT của PS99: Network.Zones_RequestPurchase (RemoteFunction)
     --    Thử nhiều dạng tham số để chắc chắn khớp server (số zone, tên zone, cả hai)
@@ -1368,6 +1519,7 @@ function AreaBuyer.buyNext()
         pcall(function() hrp0.CFrame = savedCF end)
     end
 
+    AreaBuyer._failAt[nextNum] = now()
     STATE.action = "Đang cố mở khoá: " .. zd.name
     return false
 end
@@ -1520,19 +1672,69 @@ local Hatcher = {}
 function Hatcher.needsHatch()
     if STATE.forceHatch then return true end   -- quest yêu cầu hatch -> luôn hatch
     if not CONFIG.HatchOnlyIfMissing then return true end
-    local petCount = 0
+    local petCount = nil
     pcall(function()
-        local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Pets")
+        local inv = LocalPlayer:FindFirstChild("Inventory")
+            or LocalPlayer:FindFirstChild("Pets")
+            or LocalPlayer:FindFirstChild("PetInventory")
         if inv then petCount = #inv:GetChildren() end
     end)
-    return petCount < 20 or petCount == 0
+    if petCount == nil then return false end   -- không đọc được inventory -> KHÔNG spam hatch
+    return petCount < 20
+end
+
+-- Bảng chọn trứng của PS99 (Auto Hatch / Charged Eggs / Golden Eggs) hay bị bật lên
+-- mỗi lần script bấm prompt trứng. Hàm này nhận diện bảng đó có đang mở không.
+local EGG_DIALOG_PATTERNS = { "charged eggs", "golden eggs" }
+function Hatcher.eggDialogOpen()
+    for _, e in ipairs(allButtonsCached()) do
+        local t = e.txt or ""
+        for _, pat in ipairs(EGG_DIALOG_PATTERNS) do
+            if t:find(pat) then return true end
+        end
+    end
+    return false
+end
+
+-- Đóng bảng chọn trứng (bấm Close / X / Cancel / Back...)
+function Hatcher.closeEggDialog()
+    for _, pat in ipairs({ "^close$", "close", "^x$", "✕", "^cancel$", "^back$", "đóng", "thoát" }) do
+        if Interact.clickText(pat, true) then return true end
+    end
+    return false
+end
+
+-- Xử lý khi bảng chọn trứng đang mở: bật Auto Hatch của game (1 lần), hatch, rồi ĐÓNG bảng.
+function Hatcher.handleEggDialog()
+    -- KHÔNG bấm "Auto Hatch" của game (có thể là gamepass -> mở bảng mua Robux).
+    -- Chỉ hatch thường: x99 / x8 / Hatch
+    if Interact.clickText("x99", true) or Interact.clickText("x8", true) or Interact.clickText("^hatch$", true) then
+        STATE.hatched = STATE.hatched + 1
+    end
+    -- 3) Đóng bảng để không che màn hình / không bật lại liên tục
+    Hatcher.closeEggDialog()
+    STATE.lastHatch = now() + 4   -- nghỉ 4s, không mở lại bảng trứng ngay
+    STATE.action = "Đã hatch — đóng bảng trứng"
 end
 
 function Hatcher.tick()
     if not CONFIG.AutoHatch then return end
+
+    -- 0) Bảng trứng đang mở -> xử lý & đóng, TUYỆT ĐỐI không bấm prompt mở lại
+    if Hatcher.eggDialogOpen() then
+        Hatcher.handleEggDialog()
+        return
+    end
+
     if now() - STATE.lastHatch < CONFIG.HatchInterval then return end
+
+    -- Chỉ hatch khi thật sự cần (quest yêu cầu / thiếu pet).
+    -- Nếu không rõ inventory, chỉ hatch nhử mỗi 45s để tránh bật bảng trứng liên tục.
+    if not Hatcher.needsHatch() then
+        if now() - (Hatcher._lastIdleHatch or 0) < 45 then return end
+        Hatcher._lastIdleHatch = now()
+    end
     STATE.lastHatch = now()
-    if not Hatcher.needsHatch() then return end
 
     STATE.action = "Hatch egg @ " .. STATE.currentZoneName
 
@@ -1540,12 +1742,16 @@ function Hatcher.tick()
     local ok = Interact.firePromptByText({"hatch","egg"}, true)
     if ok then
         task.wait(0.15)
-        -- menu hatch có thể hiện ra -> bấm Hatch / x8 / x99
+        -- bảng trứng vừa hiện ra -> xử lý ngay (hatch + đóng)
+        if Hatcher.eggDialogOpen() then
+            Hatcher.handleEggDialog()
+            return
+        end
         if Interact.clickText("x99", true) or Interact.clickText("x8", true) then
             STATE.hatched = STATE.hatched + 1
             return
         end
-        if Interact.clickText("hatch", true) then
+        if Interact.clickText("^hatch$", true) then
             STATE.hatched = STATE.hatched + 1
             return
         end
@@ -1554,7 +1760,7 @@ function Hatcher.tick()
     end
 
     -- 2) Thử bấm trực tiếp nút Hatch trong GUI egg
-    if Interact.clickText("hatch", true) then
+    if Interact.clickText("^hatch$", true) then
         STATE.hatched = STATE.hatched + 1
     end
 end
@@ -1719,8 +1925,8 @@ function QuestEngine.tick()
         pcall(ItemUser.tick)
     end
 
-    -- 7) Mở khoá area nếu quest cần
-    if need.buy and CONFIG.AutoBuyArea then
+    -- 7) Mở khoá area nếu quest cần (bỏ qua khi đã tới map cuối W4 — farm rank tại chỗ)
+    if need.buy and CONFIG.AutoBuyArea and not STATE.reachedEnd then
         if now() - STATE.lastBuyAttempt > 8 then
             STATE.lastBuyAttempt = now()
             pcall(AreaBuyer.buyNext)
@@ -1734,7 +1940,10 @@ function QuestEngine.tick()
 
     -- 9) Cập nhật mô tả hành động
     if #quests > 0 then
-        STATE.action = "Làm quest: " .. tostring(quests[1]):sub(1, 36)
+        STATE.action = (STATE.reachedEnd and "Farm rank: " or "Làm quest: ")
+            .. tostring(quests[1]):sub(1, 36)
+    elseif STATE.reachedEnd then
+        STATE.action = "Farm rank @ map cuối W4 (đang đập breakable)"
     end
 end
 
@@ -1775,39 +1984,96 @@ end
 local Progression = {}
 
 function Progression.tick()
-    if not CONFIG.AutoTeleport and not CONFIG.AutoBuyArea then return end
+    if not CONFIG.AutoTeleport then return end
 
-    -- CHỈ tiến sang area kế khi zone hiện tại đã "sạch" breakable (farm xong),
-    -- tránh việc cứ 10s lại teleport đi chỗ khác trong lúc đang farm.
     local hrp = charHRP()
     local hasBreakable = false
     if hrp then
         local tgt = Teleport.nearestBreakablePart(hrp.Position, CONFIG.FarmRadius)
         hasBreakable = tgt ~= nil
     end
-    if hasBreakable then return end   -- còn breakable -> đứng farm tiếp
 
-    if CONFIG.AutoBuyArea and now() - STATE.lastBuyAttempt > 15 then
-        STATE.lastBuyAttempt = now()
-        local ok = AreaBuyer.buyNext()
-        if ok and CONFIG.AutoTeleport then
-            task.wait(0.4)
-            Teleport.toZone(STATE.currentZone + 1)
+    -- Còn breakable -> đứng farm tiếp, TRỪ KHI đã farm zone này quá ZoneAdvanceInterval
+    local dwell = now() - (STATE.zoneEnteredAt or now())
+    local timeUp = CONFIG.ZoneAdvanceInterval and CONFIG.ZoneAdvanceInterval > 0
+        and dwell >= CONFIG.ZoneAdvanceInterval
+
+    -- ---- ĐÃ TỚI MAP CUỐI W4 -> ĐỨNG YÊN FARM RANK, KHÔNG ĐI ĐÂU NỮA ----
+    local w4list = getWorldZones(4)
+    local w4last = w4list[#w4list]
+    if CONFIG.W4FarmLastMap and w4last and STATE.currentWorld == 4
+        and STATE.currentZone == w4last.n then
+        STATE.reachedEnd = true
+        STATE.action = "Farm rank @ map cuối W4 (" .. w4last.name .. ")"
+        return
+    end
+
+    if hasBreakable and not timeUp then return end
+    if now() - STATE.lastBuyAttempt <= 15 then return end
+    STATE.lastBuyAttempt = now()
+
+    -- ---- Vào W4 mà bật W4FarmLastMap -> nhảy thẳng map cuối rồi farm rank ----
+    if CONFIG.W4FarmLastMap and STATE.currentWorld == 4 and w4last
+        and STATE.currentZone < w4last.n then
+        if Teleport.toZone(w4last.n) then
+            STATE.action = "W4 → map cuối (" .. w4last.name .. ") farm rank"
+            notify("HN KAITUN RANK", "Đã tới map cuối W4 — farm rank tại đây", 5)
+        end
+        return
+    end
+
+    -- ---- Tính zone kế tiếp ----
+    local TOTAL_ZONES = 279
+    local nextNum = STATE.currentZone + 1
+    if nextNum > TOTAL_ZONES then
+        if CONFIG.FarmAllWorlds then
+            nextNum = 1                       -- (tuỳ chọn) xoay vòng lại W1
+        else
+            STATE.reachedEnd = true
+            STATE.action = "Đã farm hết 4 world — farm rank tại chỗ"
+            return
         end
     end
 
-    local list = getWorldZones(STATE.currentWorld)
-    local lastZone = list[#list]
-    if lastZone and STATE.currentZone >= lastZone.n then
-        if STATE.currentWorld < CONFIG.EndWorld then
-            STATE.currentWorld = STATE.currentWorld + 1
-            local nw = getWorldZones(STATE.currentWorld)
-            if nw[1] then
-                Teleport.toZone(nw[1].n)
-                STATE.action = "Chuyển sang World " .. STATE.currentWorld
-                notify("HN KAITUN RANK", "Đã sang World " .. STATE.currentWorld, 4)
-            end
+    local nextW, nextZd = findZoneByNumber(nextNum)
+    if not nextZd then return end
+    if nextW < CONFIG.StartWorld or nextW > CONFIG.EndWorld then
+        if not CONFIG.FarmAllWorlds then
+            STATE.reachedEnd = true
+            STATE.action = "Đã farm hết dải world — farm rank tại chỗ"
+            return
         end
+        nextNum = (Worlds[CONFIG.StartWorld] and Worlds[CONFIG.StartWorld][1])
+                  and Worlds[CONFIG.StartWorld][1].n or 1
+        nextW, nextZd = findZoneByNumber(nextNum)
+        if not nextZd then return end
+    end
+
+    -- 1) Mua zone kế (acc full map -> fail = đã mở, bỏ qua)
+    if CONFIG.AutoBuyArea then
+        local ok = AreaBuyer.buyNext()
+        if ok then task.wait(0.4) end
+    end
+
+    -- 2) Sang world mới nếu zone kế thuộc world khác
+    if nextW ~= STATE.currentWorld then
+        local okw = Teleport.toWorld(nextW)
+        if okw then
+            STATE.action = "Chuyển sang World " .. nextW
+            notify("HN KAITUN RANK", "Đã sang World " .. nextW, 4)
+            task.wait(1.2)
+        else
+            STATE.action = "World " .. nextW .. " chưa mở khoá — farm tiếp world hiện tại"
+            return
+        end
+    end
+
+    -- 3) Teleport tới zone kế
+    local moved = Teleport.toZone(nextNum)
+    if moved then
+        STATE.action = string.format("Sang zone %d • W%d %s", nextNum, nextW, nextZd.name)
+    else
+        STATE.action = "Không tìm thấy zone " .. nextZd.name
     end
 end
 
@@ -2364,6 +2630,44 @@ function GUI.build()
     addToggle("antiafk", "Anti-AFK",     "AntiAFK")
     addToggle("lag",     "Lag Optimizer","LagOptimizer")
     addToggle("claim",   "Claim Reward", "AutoClaimRankReward")
+    addToggle("allworld","Farm 4 World", "FarmAllWorlds")
+
+    -- Hàng chọn World: W1 / W2 / W3 / W4
+    local worldRow = Instance.new("Frame")
+    worldRow.Size = UDim2.new(1, 0, 0, 30)
+    worldRow.BackgroundTransparency = 1
+    worldRow.Parent = grid
+    local worldLayout = Instance.new("UIGridLayout")
+    worldLayout.CellSize = UDim2.new(0.235, 0, 0, 30)
+    worldLayout.CellPadding = UDim2.new(0.02, 0, 0, 0)
+    worldLayout.FillDirection = Enum.FillDirection.Horizontal
+    worldLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    worldLayout.Parent = worldRow
+    local worldBtns = {}
+    for w = 1, 4 do
+        local wb = Instance.new("TextButton")
+        wb.BackgroundColor3 = (STATE.currentWorld == w) and COLORS.accent or COLORS.panel2
+        wb.Text = "W" .. w
+        wb.Font = Enum.Font.GothamBold
+        wb.TextColor3 = COLORS.text
+        wb.TextSize = 12
+        wb.BorderSizePixel = 0
+        wb.AutoButtonColor = false
+        wb.LayoutOrder = w
+        wb.Parent = worldRow
+        corner(wb, 7)
+        worldBtns[w] = wb
+        wb.MouseButton1Click:Connect(function()
+            local ok = Teleport.toWorld(w)
+            for i, b in ipairs(worldBtns) do
+                b.BackgroundColor3 = (i == STATE.currentWorld) and COLORS.accent or COLORS.panel2
+            end
+            notify("HN KAITUN RANK",
+                ok and ("Đã chuyển World " .. w) or ("World " .. w .. ": chưa mở khoá / không tìm thấy cổng"), 4)
+        end)
+    end
+
+    GUI.worldBtns = worldBtns
 
     -- Nút Inspector: dump cấu trúc game thật (remotes, prompts, buttons, breakables)
     local inspectBtn = Instance.new("TextButton")
@@ -2433,8 +2737,22 @@ function GUI.update()
     statLabels.area.Text = fmtNum(STATE.areasBought)
     statLabels.antiafk.Text = CONFIG.AntiAFK and "BẬT ✓" or "TẮT ✕"
     statLabels.antiafk.TextColor3 = CONFIG.AntiAFK and COLORS.green or COLORS.red
-    statLabels.progress.Text = string.format("Zone %d/279 • Farm %d lượt",
-        STATE.currentZone, STATE.breakables)
+    local loopTxt
+    if STATE.reachedEnd then
+        loopTxt = " • FARM RANK"
+    elseif CONFIG.FarmAllWorlds then
+        loopTxt = " • vòng 4 world"
+    else
+        loopTxt = ""
+    end
+    statLabels.progress.Text = string.format("Zone %d/279%s • Farm %d lượt",
+        STATE.currentZone, loopTxt, STATE.breakables)
+    -- tô sáng nút World đang đứng
+    if GUI.worldBtns then
+        for i, b in ipairs(GUI.worldBtns) do
+            b.BackgroundColor3 = (i == STATE.currentWorld) and COLORS.accent or COLORS.panel2
+        end
+    end
 end
 
 --============================================================================
@@ -2453,6 +2771,16 @@ function Main.start()
     if curZoneData then
         STATE.currentZoneName = curZoneData.name
     end
+
+    -- Chỉ sang StartWorld nếu world đang đứng KHÁC StartWorld.
+    -- (Nếu acc đã đứng sẵn trong W4 thì giữ nguyên zone hiện tại, không kéo về Fantasy Spawn.)
+    if CONFIG.StartWorld and CONFIG.StartWorld > 1 and STATE.currentWorld ~= CONFIG.StartWorld then
+        task.spawn(function()
+            task.wait(2)
+            pcall(function() Teleport.toWorld(CONFIG.StartWorld) end)
+        end)
+    end
+    STATE.zoneEnteredAt = now()
 
     -- bật anti-afk & lag optimizer
     AntiAFK.start()

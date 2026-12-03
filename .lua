@@ -1,0 +1,1568 @@
+--[[
+==========================================================================================
+   ██╗  ██╗███╗   ██╗    ██╗  ██╗ █████╗ ██╗████████╗██╗   ██╗███╗   ██╗
+   ██║  ██║████╗  ██║    ██║ ██╔╝██╔══██╗██║╚══██╔══╝██║   ██║████╗  ██║
+   ███████║██╔██╗ ██║    █████╔╝ ███████║██║   ██║   ██║   ██║██╔██╗ ██║
+   ██╔══██║██║╚██╗██║    ██╔═██╗ ██╔══██║██║   ██║   ██║   ██║██║╚██╗██║
+   ██║  ██║██║ ╚████║    ██║  ██╗██║  ██║██║   ██║   ╚██████╔╝██║ ╚████║
+   ╚═╝  ╚═╝╚═╝  ╚═══╝    ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝   ╚═╝    ╚═════╝ ╚═╝  ╚═══╝
+                        H N   K A I T U N   R A N K
+              Pet Simulator 99  •  Auto Rank / Auto Farm  •  World 1 → 4
+==========================================================================================
+   Script      : HN KAITUN RANK
+   Chức năng   : Auto Rank Quest, Auto Farm, Auto Teleport, Auto Buy Area,
+                 Auto Hatch Egg, Auto Use (Boost/Fruit/Flag/Potion),
+                 Anti-AFK, Lag Optimizer.
+   Hiển thị     : Uptime • Zone Farm • Đang làm gì • Rank • Anti-AFK
+   Tác giả     : HN (SuperNinja build)
+   Dữ liệu vùng: biggamesapi.io (World 1 → World 4, 279 zones)
+   Lưu ý       : Script dành cho môi trường executor Roblox (Delta, Fluxus,
+                 Solara, Wave, ...). Hãy dùng tài khoản phụ / alt.
+==========================================================================================
+]]
+
+--============================================================================
+-- 0. KHỞI TẠO DỊCH VỤ & HẰNG SỐ
+--============================================================================
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local VirtualUser       = game:GetService("VirtualUser")
+local Lighting          = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace         = game:GetService("Workspace")
+local StarterGui        = game:GetService("StarterGui")
+local HttpService       = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+--============================================================================
+-- 1. CẤU HÌNH NGƯỜI DÙNG (có thể sửa trực tiếp)
+--============================================================================
+local CONFIG = {
+    -- Tiến trình
+    StartWorld          = 1,      -- Bắt đầu từ world nào
+    EndWorld            = 4,      -- Kết thúc ở world nào
+    AutoRank            = true,   -- Tự làm quest rank
+    AutoFarm            = true,   -- Tự farm breakables
+    AutoTeleport        = true,   -- Tự teleport sang zone/area kế
+    AutoBuyArea         = true,   -- Tự mở khoá area kế tiếp
+    AutoHatch           = true,   -- Tự hatch egg nếu thiếu pet cho zone
+    AutoUseBoost        = true,   -- Tự dùng boost khi quest yêu cầu
+    AutoUseFruit        = true,   -- Tự ăn fruit khi quest yêu cầu
+    AutoUseFlag         = true,   -- Tự cắm flag khi quest yêu cầu
+    AutoUsePotion       = true,   -- Tự dùng potion khi quest yêu cầu
+    AutoClaimRankReward = true,   -- Tự nhận thưởng rank
+    AntiAFK             = true,   -- Chống kick 20 phút
+    LagOptimizer        = true,   -- Giảm lag / tăng FPS
+
+    -- Tốc độ vòng lặp (giây)
+    FarmInterval        = 0.35,
+    QuestInterval       = 1.0,
+    HatchInterval       = 0.6,
+    UseItemInterval     = 2.5,
+
+    -- Hatch
+    MaxEggSlots         = 50,     -- Số egg hatch song song tối đa
+    HatchOnlyIfMissing  = true,   -- Chỉ hatch khi pet yếu / thiếu
+
+    -- Anti-AFK
+    AntiAFKInterval     = 55,     -- giây
+
+    -- Teleport
+    TeleportHeight      = 6,      -- độ cao khi dịch chuyển (tránh kẹt)
+    WalkToBreakable     = true,   -- đi tới breakable gần nhất
+
+    -- Debug
+    Verbose             = false,
+}
+
+--============================================================================
+-- 2. DATABASE VÙNG (World 1 → World 4) - nguồn: biggamesapi.io
+--============================================================================
+local Worlds = {}
+
+Worlds[1] = {
+  {n=1, name="Spawn", cur="Coins"},
+  {n=2, name="Colorful Forest", cur="Coins"},
+  {n=3, name="Castle", cur="Coins"},
+  {n=4, name="Green Forest", cur="Coins"},
+  {n=5, name="Autumn", cur="Coins"},
+  {n=6, name="Cherry Blossom", cur="Coins"},
+  {n=7, name="Farm", cur="Coins"},
+  {n=8, name="Backyard", cur="Coins"},
+  {n=9, name="Misty Falls", cur="Coins"},
+  {n=10, name="Mine", cur="Coins"},
+  {n=11, name="Crystal Caverns", cur="Coins"},
+  {n=12, name="Dead Forest", cur="Coins"},
+  {n=13, name="Dark Forest", cur="Coins"},
+  {n=14, name="Mushroom Field", cur="Coins"},
+  {n=15, name="Enchanted Forest", cur="Coins"},
+  {n=16, name="Crimson Forest", cur="Coins"},
+  {n=17, name="Jungle", cur="Coins"},
+  {n=18, name="Jungle Temple", cur="Coins"},
+  {n=19, name="Oasis", cur="Coins"},
+  {n=20, name="Beach", cur="Coins"},
+  {n=21, name="Coral Reef", cur="Coins"},
+  {n=22, name="Shipwreck", cur="Coins"},
+  {n=23, name="Atlantis", cur="Coins"},
+  {n=24, name="Palm Beach", cur="Coins"},
+  {n=25, name="Tiki", cur="Coins"},
+  {n=26, name="Pirate Cove", cur="Coins"},
+  {n=27, name="Pirate Tavern", cur="Coins"},
+  {n=28, name="Shanty Town", cur="Coins"},
+  {n=29, name="Desert Village", cur="Coins"},
+  {n=30, name="Fossil Digsite", cur="Coins"},
+  {n=31, name="Desert Pyramids", cur="Coins"},
+  {n=32, name="Red Desert", cur="Coins"},
+  {n=33, name="Wild West", cur="Coins"},
+  {n=34, name="Grand Canyons", cur="Coins"},
+  {n=35, name="Safari", cur="Coins"},
+  {n=36, name="Mountains", cur="Coins"},
+  {n=37, name="Snow Village", cur="Coins"},
+  {n=38, name="Icy Peaks", cur="Coins"},
+  {n=39, name="Ice Rink", cur="Coins"},
+  {n=40, name="Ski Town", cur="Coins"},
+  {n=41, name="Hot Springs", cur="Coins"},
+  {n=42, name="Fire and Ice", cur="Coins"},
+  {n=43, name="Volcano", cur="Coins"},
+  {n=44, name="Obsidian Cave", cur="Coins"},
+  {n=45, name="Lava Forest", cur="Coins"},
+  {n=46, name="Underworld", cur="Coins"},
+  {n=47, name="Underworld Bridge", cur="Coins"},
+  {n=48, name="Underworld Castle", cur="Coins"},
+  {n=49, name="Metal Dojo", cur="Coins"},
+  {n=50, name="Fire Dojo", cur="Coins"},
+  {n=51, name="Samurai Village", cur="Coins"},
+  {n=52, name="Bamboo Forest", cur="Coins"},
+  {n=53, name="Zen Garden", cur="Coins"},
+  {n=54, name="Flower Field", cur="Coins"},
+  {n=55, name="Fairytale Meadows", cur="Coins"},
+  {n=56, name="Fairytale Castle", cur="Coins"},
+  {n=57, name="Royal Kingdom", cur="Coins"},
+  {n=58, name="Fairy Castle", cur="Coins"},
+  {n=59, name="Cozy Village", cur="Coins"},
+  {n=60, name="Rainbow River", cur="Coins"},
+  {n=61, name="Colorful Mines", cur="Coins"},
+  {n=62, name="Colorful Mountains", cur="Coins"},
+  {n=63, name="Frost Mountains", cur="Coins"},
+  {n=64, name="Ice Sculptures", cur="Coins"},
+  {n=65, name="Snowman Town", cur="Coins"},
+  {n=66, name="Ice Castle", cur="Coins"},
+  {n=67, name="Polar Express", cur="Coins"},
+  {n=68, name="Firefly Cold Forest", cur="Coins"},
+  {n=69, name="Golden Road", cur="Coins"},
+  {n=70, name="No Path Forest", cur="Coins"},
+  {n=71, name="Ancient Ruins", cur="Coins"},
+  {n=72, name="Runic Altar", cur="Coins"},
+  {n=73, name="Wizard Tower", cur="Coins"},
+  {n=74, name="Witch Marsh", cur="Coins"},
+  {n=75, name="Haunted Forest", cur="Coins"},
+  {n=76, name="Haunted Graveyard", cur="Coins"},
+  {n=77, name="Haunted Mansion", cur="Coins"},
+  {n=78, name="Dungeon Entrance", cur="Coins"},
+  {n=79, name="Dungeon", cur="Coins"},
+  {n=80, name="Treasure Dungeon", cur="Coins"},
+  {n=81, name="Empyrean Dungeon", cur="Coins"},
+  {n=82, name="Mythic Dungeon", cur="Coins"},
+  {n=83, name="Cotton Candy Forest", cur="Coins"},
+  {n=84, name="Gummy Forest", cur="Coins"},
+  {n=85, name="Chocolate Waterfall", cur="Coins"},
+  {n=86, name="Sweets", cur="Coins"},
+  {n=87, name="Toys and Blocks", cur="Coins"},
+  {n=88, name="Carnival", cur="Coins"},
+  {n=89, name="Theme Park", cur="Coins"},
+  {n=90, name="Clouds", cur="Coins"},
+  {n=91, name="Cloud Garden", cur="Coins"},
+  {n=92, name="Cloud Forest", cur="Coins"},
+  {n=93, name="Cloud Houses", cur="Coins"},
+  {n=94, name="Cloud Palace", cur="Coins"},
+  {n=95, name="Heaven Gates", cur="Coins"},
+  {n=96, name="Heaven", cur="Coins"},
+  {n=97, name="Heaven Golden Castle", cur="Coins"},
+  {n=98, name="Colorful Clouds", cur="Coins"},
+  {n=99, name="Rainbow Road", cur="Coins"},
+}
+
+Worlds[2] = {
+  {n=100, name="Tech Spawn", cur="TechCoins"},
+  {n=101, name="Futuristic City", cur="TechCoins"},
+  {n=102, name="Hologram Forest", cur="TechCoins"},
+  {n=103, name="Robot Farm", cur="TechCoins"},
+  {n=104, name="Bit Stream", cur="TechCoins"},
+  {n=105, name="Neon Mine", cur="TechCoins"},
+  {n=106, name="Mushroom Lab", cur="TechCoins"},
+  {n=107, name="Virtual Garden", cur="TechCoins"},
+  {n=108, name="Data Tree Farm", cur="TechCoins"},
+  {n=109, name="Tech Jungle", cur="TechCoins"},
+  {n=110, name="Lava Jungle", cur="TechCoins"},
+  {n=111, name="Oasis Ruins", cur="TechCoins"},
+  {n=112, name="Future Beach", cur="TechCoins"},
+  {n=113, name="Tech Reef", cur="TechCoins"},
+  {n=114, name="Robo Pirates", cur="TechCoins"},
+  {n=115, name="Cyber Cove", cur="TechCoins"},
+  {n=116, name="Runic Desert", cur="TechCoins"},
+  {n=117, name="Charged Pyramids", cur="TechCoins"},
+  {n=118, name="Fallout Desert", cur="TechCoins"},
+  {n=119, name="Tech Wild West", cur="TechCoins"},
+  {n=120, name="Cuboid Canyon", cur="TechCoins"},
+  {n=121, name="Frozen Mountains", cur="TechCoins"},
+  {n=122, name="Frostbyte Forest", cur="TechCoins"},
+  {n=123, name="Forcefield Mine", cur="TechCoins"},
+  {n=124, name="Cyber Base Camp", cur="TechCoins"},
+  {n=125, name="Frosted City", cur="TechCoins"},
+  {n=126, name="Cracked Iceberg", cur="TechCoins"},
+  {n=127, name="Melted River", cur="TechCoins"},
+  {n=128, name="Nexus", cur="TechCoins"},
+  {n=129, name="Secure Coast", cur="TechCoins"},
+  {n=130, name="Nuclear Forest", cur="TechCoins"},
+  {n=131, name="Radiation Mine", cur="TechCoins"},
+  {n=132, name="Exploded Reactor", cur="TechCoins"},
+  {n=133, name="Spaceship Dock", cur="TechCoins"},
+  {n=134, name="Rocky Planet", cur="TechCoins"},
+  {n=135, name="Lunar Planet", cur="TechCoins"},
+  {n=136, name="Mars Planet", cur="TechCoins"},
+  {n=137, name="Saturn Planet", cur="TechCoins"},
+  {n=138, name="Comet Planet", cur="TechCoins"},
+  {n=139, name="Galaxy Port", cur="TechCoins"},
+  {n=140, name="Electric Garden", cur="TechCoins"},
+  {n=141, name="Mutated Forest", cur="TechCoins"},
+  {n=142, name="Neon City", cur="TechCoins"},
+  {n=143, name="Arcade Town", cur="TechCoins"},
+  {n=144, name="Robot Factory", cur="TechCoins"},
+  {n=145, name="Egg Incubator", cur="TechCoins"},
+  {n=146, name="Hi-Tech Hive", cur="TechCoins"},
+  {n=147, name="Spore Garden", cur="TechCoins"},
+  {n=148, name="UFO Forest", cur="TechCoins"},
+  {n=149, name="Alien Lab", cur="TechCoins"},
+  {n=150, name="Alien Mothership", cur="TechCoins"},
+  {n=151, name="Space Forge", cur="TechCoins"},
+  {n=152, name="Space Factory", cur="TechCoins"},
+  {n=153, name="Space Junkyard", cur="TechCoins"},
+  {n=154, name="Steampunk Alley", cur="TechCoins"},
+  {n=155, name="Steampunk Town", cur="TechCoins"},
+  {n=156, name="Steampunk Clockwork", cur="TechCoins"},
+  {n=157, name="Steampunk Airship", cur="TechCoins"},
+  {n=158, name="Circuit Board", cur="TechCoins"},
+  {n=159, name="Mothership Circuit Board", cur="TechCoins"},
+  {n=160, name="Wizard Ruins", cur="TechCoins"},
+  {n=161, name="Wizard Forest", cur="TechCoins"},
+  {n=162, name="Wizard Tech Forest", cur="TechCoins"},
+  {n=163, name="Wizard Tech Tower", cur="TechCoins"},
+  {n=164, name="Wizard Dungeon", cur="TechCoins"},
+  {n=165, name="Cyberpunk Undercity", cur="TechCoins"},
+  {n=166, name="Cyberpunk Industrial", cur="TechCoins"},
+  {n=167, name="Cyberpunk City", cur="TechCoins"},
+  {n=168, name="Cyberpunk Road", cur="TechCoins"},
+  {n=169, name="Tech Ninja Kyoto", cur="TechCoins"},
+  {n=170, name="Tech Samurai", cur="TechCoins"},
+  {n=171, name="Tech Ninja Village", cur="TechCoins"},
+  {n=172, name="Tech Ninja City", cur="TechCoins"},
+  {n=173, name="Dominus Dungeon", cur="TechCoins"},
+  {n=174, name="Dominus Vault", cur="TechCoins"},
+  {n=175, name="Dominus Lair", cur="TechCoins"},
+  {n=176, name="Holographic Powerplant", cur="TechCoins"},
+  {n=177, name="Holographic City", cur="TechCoins"},
+  {n=178, name="Holographic Forest", cur="TechCoins"},
+  {n=179, name="Holographic Mine", cur="TechCoins"},
+  {n=180, name="Dark Tech Cove", cur="TechCoins"},
+  {n=181, name="Dark Tech Ruins", cur="TechCoins"},
+  {n=182, name="Dark Tech Castle", cur="TechCoins"},
+  {n=183, name="Dark Tech Dungeon", cur="TechCoins"},
+  {n=184, name="Dark Tech Forest", cur="TechCoins"},
+  {n=185, name="Hacker Powerplant", cur="TechCoins"},
+  {n=186, name="Hacker Compound", cur="TechCoins"},
+  {n=187, name="Hacker Base", cur="TechCoins"},
+  {n=188, name="Hacker Error", cur="TechCoins"},
+  {n=189, name="Glitch Forest", cur="TechCoins"},
+  {n=190, name="Glitch City", cur="TechCoins"},
+  {n=191, name="Glitch Skyscrapers", cur="TechCoins"},
+  {n=192, name="Glitch Town", cur="TechCoins"},
+  {n=193, name="Glitch Quantum", cur="TechCoins"},
+  {n=194, name="Quantum Forest", cur="TechCoins"},
+  {n=195, name="Quantum Space Base", cur="TechCoins"},
+  {n=196, name="Quantum Galaxy", cur="TechCoins"},
+  {n=197, name="Void Atomic", cur="TechCoins"},
+  {n=198, name="Void Fracture", cur="TechCoins"},
+  {n=199, name="Void Spiral", cur="TechCoins"},
+}
+
+Worlds[3] = {
+  {n=200, name="Prison Tower", cur="VoidCoins"},
+  {n=201, name="Prison Block", cur="VoidCoins"},
+  {n=202, name="Prison Cafeteria", cur="VoidCoins"},
+  {n=203, name="Prison Yard", cur="VoidCoins"},
+  {n=204, name="Prison HQ", cur="VoidCoins"},
+  {n=205, name="Beach Island", cur="VoidCoins"},
+  {n=206, name="Ocean Island", cur="VoidCoins"},
+  {n=207, name="Tiki Island", cur="VoidCoins"},
+  {n=208, name="Jungle Island", cur="VoidCoins"},
+  {n=209, name="Volcano Island", cur="VoidCoins"},
+  {n=210, name="Hacker Matrix", cur="VoidCoins"},
+  {n=211, name="Hacker Fortress", cur="VoidCoins"},
+  {n=212, name="Hacker Cave", cur="VoidCoins"},
+  {n=213, name="Hacker Lab", cur="VoidCoins"},
+  {n=214, name="Hacker Mainframe", cur="VoidCoins"},
+  {n=215, name="Dirt Village", cur="VoidCoins"},
+  {n=216, name="Stone Forts", cur="VoidCoins"},
+  {n=217, name="Silver City", cur="VoidCoins"},
+  {n=218, name="Golden Metropolis", cur="VoidCoins"},
+  {n=219, name="Diamond Mega City", cur="VoidCoins"},
+  {n=220, name="Kawaii Tokyo", cur="VoidCoins"},
+  {n=221, name="Kawaii Village", cur="VoidCoins"},
+  {n=222, name="Kawaii Grove", cur="VoidCoins"},
+  {n=223, name="Kawaii Dreamland", cur="VoidCoins"},
+  {n=224, name="Kawaii Temple", cur="VoidCoins"},
+  {n=225, name="Grassy Plains", cur="VoidCoins"},
+  {n=226, name="Rocky Ridge", cur="VoidCoins"},
+  {n=227, name="Crystal Lake", cur="VoidCoins"},
+  {n=228, name="Electro Forge", cur="VoidCoins"},
+  {n=229, name="Elemental Realm", cur="VoidCoins"},
+  {n=230, name="Elysium Fields", cur="VoidCoins"},
+  {n=231, name="Ocean Paradise", cur="VoidCoins"},
+  {n=232, name="Lost Library", cur="VoidCoins"},
+  {n=233, name="Nebula Forest", cur="VoidCoins"},
+  {n=234, name="Aether Colosseum", cur="VoidCoins"},
+  {n=235, name="Doodle Meadow", cur="VoidCoins"},
+  {n=236, name="Doodle Safari", cur="VoidCoins"},
+  {n=237, name="Doodle Fairyland", cur="VoidCoins"},
+  {n=238, name="Doodle Cave", cur="VoidCoins"},
+  {n=239, name="Doodle Oasis", cur="VoidCoins"},
+}
+
+Worlds[4] = {
+  {n=240, name="Fantasy Spawn", cur="FantasyCoins"},
+  {n=241, name="Flora Falls", cur="FantasyCoins"},
+  {n=242, name="Lantern Forest", cur="FantasyCoins"},
+  {n=243, name="Honeycomb Hollow", cur="FantasyCoins"},
+  {n=244, name="Fairy Glade", cur="FantasyCoins"},
+  {n=245, name="Windmill Point", cur="FantasyCoins"},
+  {n=246, name="Radiant Runestones", cur="FantasyCoins"},
+  {n=247, name="Fogbound Forest", cur="FantasyCoins"},
+  {n=248, name="Rune Graveyard", cur="FantasyCoins"},
+  {n=249, name="Halo Spires", cur="FantasyCoins"},
+  {n=250, name="Twilight Grove", cur="FantasyCoins"},
+  {n=251, name="Moonlight Ridge", cur="FantasyCoins"},
+  {n=252, name="Starroot Highlands", cur="FantasyCoins"},
+  {n=253, name="Aether Archways", cur="FantasyCoins"},
+  {n=254, name="Celestial Watchtower", cur="FantasyCoins"},
+  {n=255, name="Whispering Hills", cur="FantasyCoins"},
+  {n=256, name="Runestone Bluff", cur="FantasyCoins"},
+  {n=257, name="Totem Trail", cur="FantasyCoins"},
+  {n=258, name="Wyrmwatch Ridge", cur="FantasyCoins"},
+  {n=259, name="Highcliff Sanctuary", cur="FantasyCoins"},
+  {n=260, name="Ember Cliffs", cur="FantasyCoins"},
+  {n=261, name="Charred Canyon", cur="FantasyCoins"},
+  {n=262, name="Ember Chasm", cur="FantasyCoins"},
+  {n=263, name="Molten Nest", cur="FantasyCoins"},
+  {n=264, name="Obsidian Spire", cur="FantasyCoins"},
+  {n=265, name="Crystalfall Hollow", cur="FantasyCoins"},
+  {n=266, name="Glimmer Grottos", cur="FantasyCoins"},
+  {n=267, name="Mirror Tome Path", cur="FantasyCoins"},
+  {n=268, name="Scribes Terrace", cur="FantasyCoins"},
+  {n=269, name="Archivists Tower", cur="FantasyCoins"},
+  {n=270, name="Mystmire Bloom", cur="FantasyCoins"},
+  {n=271, name="Lotus Fenlight", cur="FantasyCoins"},
+  {n=272, name="Faerie Hex Glade", cur="FantasyCoins"},
+  {n=273, name="Bloomcourt Terrace", cur="FantasyCoins"},
+  {n=274, name="Toadstool Throne", cur="FantasyCoins"},
+  {n=275, name="Bloomfade Crossing", cur="FantasyCoins"},
+  {n=276, name="Duskwillow Path", cur="FantasyCoins"},
+  {n=277, name="Wraithcap Grove", cur="FantasyCoins"},
+  {n=278, name="Veilroot Depths", cur="FantasyCoins"},
+  {n=279, name="Hollow Veil Castle", cur="FantasyCoins"},
+}
+
+--============================================================================
+-- 3. BẢNG TÊN RANK (1 → 40)
+--============================================================================
+local RankTitles = {
+    [1]="Noob",[2]="Beginner",[3]="Rookie",[4]="Adventurer",[5]="Experienced",
+    [6]="Pro",[7]="Elite",[8]="Expert",[9]="Master",[10]="Legend",
+    [11]="Champion",[12]="Superstar",[13]="Guardian",[14]="Titan",[15]="Sentinel",
+    [16]="Vanguard",[17]="Crusader",[18]="Conqueror",[19]="Monarch",[20]="Ascendant",
+    [21]="Awakened",[22]="Architect",[23]="Visionary",[24]="Prodigy",[25]="Seer",
+    [26]="Celestial",[27]="Apex",[28]="Oracle",[29]="Voidborn",[30]="Cosmic",
+    [31]="Demigod",[32]="Mythic",[33]="Realmlord",[34]="Ancient",[35]="Mythkeeper",
+    [36]="Soulforge",[37]="Starbreaker",[38]="Timekeeper",[39]="Kingmaker",[40]="Herald",
+}
+
+--============================================================================
+-- 4. TRẠNG THÁI TOÀN CỤC
+--============================================================================
+local STATE = {
+    running      = false,
+    startTime    = os.time(),
+    currentWorld = CONFIG.StartWorld,
+    currentZone  = 1,           -- số thứ tự zone (1..279)
+    currentZoneName = "Spawn",
+    action       = "Đang khởi động...",
+    rank         = 0,
+    rankTitle    = "?",
+    stars        = 0,
+    antiAFK      = CONFIG.AntiAFK,
+    hatched      = 0,
+    areasBought  = 0,
+    lastBuyAttempt = 0,
+    lastHatch    = 0,
+    lastUseItem  = 0,
+    lastAntiAFK  = 0,
+    quests       = {},          -- danh sách quest đang active
+    lagOptimized = false,
+}
+
+--============================================================================
+-- 5. TIỆN ÍCH
+--============================================================================
+local function log(msg)
+    if CONFIG.Verbose then
+        print("[HN KAITUN] " .. tostring(msg))
+    end
+end
+
+local function now() return os.time() end
+
+local function fmtUptime(sec)
+    sec = math.floor(sec or 0)
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%02d:%02d:%02d", h, m, s)
+    end
+    return string.format("%02d:%02d", m, s)
+end
+
+local function fmtNum(n)
+    n = tonumber(n) or 0
+    if n >= 1e12 then return string.format("%.2fT", n/1e12) end
+    if n >= 1e9  then return string.format("%.2fB", n/1e9) end
+    if n >= 1e6  then return string.format("%.2fM", n/1e6) end
+    if n >= 1e3  then return string.format("%.1fK", n/1e3) end
+    return tostring(math.floor(n))
+end
+
+-- Gửi thông báo trong game (an toàn)
+local function notify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = duration or 4,
+        })
+    end)
+end
+
+-- Lấy danh sách zone của 1 world
+local function getWorldZones(worldNum)
+    return Worlds[worldNum] or {}
+end
+
+-- Tìm zone theo số thứ tự (1..279) -> trả về {world, data, indexInWorld}
+local function findZoneByNumber(zoneNum)
+    for w = 1, 4 do
+        local list = Worlds[w]
+        for i, z in ipairs(list) do
+            if z.n == zoneNum then
+                return w, z, i
+            end
+        end
+    end
+    return nil
+end
+
+-- Lấy zone kế tiếp (theo thứ tự n)
+local function getNextZone(zoneNum)
+    return findZoneByNumber(zoneNum + 1)
+end
+
+--============================================================================
+-- 6. ĐỌC DỮ LIỆU NGƯỜI CHƠI (rank, tiền tệ, zone hiện tại)
+--    PS99 lưu dữ liệu ở nhiều nơi tuỳ phiên bản -> thử nhiều chiến lược.
+--============================================================================
+local DataReader = {}
+
+-- Tìm 1 TextLabel/TextBox chứa chuỗi khớp pattern trong PlayerGui
+local function scanGuiForText(pattern)
+    local found = nil
+    pcall(function()
+        for _, gui in ipairs(PlayerGui:GetDescendants()) do
+            if (gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox")) and gui.Text then
+                local m = string.match(gui.Text, pattern)
+                if m then found = m; return end
+            end
+        end
+    end)
+    return found
+end
+
+-- Lấy Coins / Diamonds từ leaderstats hoặc GUI
+function DataReader.getCurrency()
+    local coins, diamonds = 0, 0
+    pcall(function()
+        local ls = LocalPlayer:FindFirstChild("leaderstats")
+        if ls then
+            for _, v in ipairs(ls:GetChildren()) do
+                local nm = v.Name:lower()
+                if nm:find("coin") then coins = tonumber(v.Value) or 0 end
+                if nm:find("diamond") or nm:find("gem") then diamonds = tonumber(v.Value) or 0 end
+            end
+        end
+    end)
+    -- fallback: đọc từ GUI (dạng "1.2M")
+    if coins == 0 then
+        local t = scanGuiForText("^([%d%.]+[KMBT]?)$")
+        -- không chắc chắn -> bỏ qua
+    end
+    return coins, diamonds
+end
+
+-- Lấy rank hiện tại (số) + số sao
+function DataReader.getRank()
+    local rank, stars = STATE.rank, STATE.stars
+    -- Chiến lược 1: quét GUI tìm "Rank 12" hoặc "12 | Superstar"
+    pcall(function()
+        for _, gui in ipairs(PlayerGui:GetDescendants()) do
+            if gui:IsA("TextLabel") and gui.Text then
+                local r = string.match(gui.Text, "[Rr]ank%s*(%d+)")
+                if r then rank = tonumber(r) end
+                local s = string.match(gui.Text, "(%d+)%s*[Ss]tar")
+                if s then stars = tonumber(s) end
+            end
+        end
+    end)
+    -- Chiến lược 2: đọc từ một attribute/Value nếu có
+    pcall(function()
+        local v = LocalPlayer:GetAttribute("Rank") or LocalPlayer:GetAttribute("RankNumber")
+        if v then rank = tonumber(v) end
+        local sv = LocalPlayer:GetAttribute("Stars")
+        if sv then stars = tonumber(sv) end
+    end)
+    if rank and rank > 0 then
+        STATE.rank = rank
+        STATE.rankTitle = RankTitles[rank] or "?"
+    end
+    STATE.stars = stars or 0
+    return STATE.rank, STATE.stars
+end
+
+-- Xác định zone hiện tại dựa trên vị trí nhân vật
+function DataReader.detectCurrentZone()
+    local char = LocalPlayer.Character
+    if not char then return STATE.currentZone end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return STATE.currentZone end
+    local pos = hrp.Position
+    local best, bestDist = STATE.currentZone, math.huge
+    -- chỉ quét zone của world hiện tại (rẻ hơn nhiều so với quét cả 4 world)
+    pcall(function()
+        for _, z in ipairs(getWorldZones(STATE.currentWorld)) do
+            local model = ZoneFinder.findZoneModel(z.name)
+            if model then
+                local part = ZoneFinder.getModelPart(model)
+                if part then
+                    local d = (part.Position - pos).Magnitude
+                    if d < bestDist then bestDist = d; best = z.n end
+                end
+            end
+        end
+    end)
+    if bestDist < 400 then
+        STATE.currentZone = best
+        local _, zd = findZoneByNumber(best)
+        if zd then STATE.currentZoneName = zd.name end
+    end
+    return STATE.currentZone
+end
+
+--============================================================================
+-- 7. TÌM MODEL ZONE TRONG WORKSPACE (dùng cho teleport & detect)
+--============================================================================
+ZoneFinder = {}
+
+local zoneCache = {}
+local zoneIndex = nil          -- bảng {tên zone -> model}, xây 1 lần
+local zonePartCache = {}       -- {tên zone -> BasePart đại diện}
+
+local MAP_NAMES = {"Map","Map2","Map3","Map4","World1","World2","World3","World4","Zones","Areas"}
+
+-- Xây index 1 lần: quét direct children của các map folder (rẻ)
+local function buildZoneIndex()
+    zoneIndex = {}
+    for _, nm in ipairs(MAP_NAMES) do
+        local m = Workspace:FindFirstChild(nm)
+        if m then
+            for _, child in ipairs(m:GetChildren()) do
+                if child:IsA("Model") or child:IsA("Folder") then
+                    zoneIndex[child.Name] = child
+                end
+            end
+        end
+    end
+end
+
+function ZoneFinder.findZoneModel(zoneName)
+    local cached = zoneCache[zoneName]
+    if cached and cached.Parent then return cached end
+    zoneCache[zoneName] = nil
+
+    if not zoneIndex then buildZoneIndex() end
+    local found = zoneIndex[zoneName]
+    if found and found.Parent then
+        zoneCache[zoneName] = found
+        return found
+    end
+
+    -- fallback: deep search 1 lần (chỉ khi zone không phải direct child)
+    for _, nm in ipairs(MAP_NAMES) do
+        local m = Workspace:FindFirstChild(nm)
+        if m then
+            for _, d in ipairs(m:GetDescendants()) do
+                if d.Name == zoneName and (d:IsA("Model") or d:IsA("Folder")) then
+                    zoneCache[zoneName] = d
+                    return d
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Lấy 1 BasePart đại diện của model (ưu tiên spawn/center) - có cache
+function ZoneFinder.getModelPart(model)
+    if not model then return nil end
+    if model:IsA("BasePart") then return model end
+    local cached = zonePartCache[model.Name]
+    if cached and cached.Parent then return cached end
+    local pref = {"Spawn","Center","Gate","Floor","Base","Main"}
+    for _, pn in ipairs(pref) do
+        local p = model:FindFirstChild(pn, true)
+        if p and p:IsA("BasePart") then
+            zonePartCache[model.Name] = p
+            return p
+        end
+    end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            zonePartCache[model.Name] = d
+            return d
+        end
+    end
+    return nil
+end
+
+--============================================================================
+-- 8. TELEPORT TỚI ZONE
+--============================================================================
+local Teleport = {}
+
+function Teleport.toZone(zoneNum)
+    local w, zd, idx = findZoneByNumber(zoneNum)
+    if not zd then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local model = ZoneFinder.findZoneModel(zd.name)
+    local targetPart = ZoneFinder.getModelPart(model)
+    if not targetPart then
+        STATE.action = "Không tìm thấy zone: " .. zd.name
+        return false
+    end
+
+    local targetPos = targetPart.Position + Vector3.new(0, CONFIG.TeleportHeight, 0)
+    pcall(function()
+        hrp.CFrame = CFrame.new(targetPos)
+    end)
+    STATE.currentWorld = w
+    STATE.currentZone = zoneNum
+    STATE.currentZoneName = zd.name
+    STATE.action = string.format("Teleport → W%d %s", w, zd.name)
+    log(STATE.action)
+    return true
+end
+
+-- Teleport tới breakable gần nhất trong zone hiện tại (để farm)
+local _lastBreakScan = 0
+local _breakCache = {}   -- danh sách breakable part của zone hiện tại
+local _breakCacheZone = nil
+
+function Teleport.toNearestBreakable()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    -- làm mới cache mỗi 2.5s hoặc khi đổi zone (tránh quét liên tục -> giảm lag)
+    if now() - _lastBreakScan > 2.5 or #_breakCache == 0 or _breakCacheZone ~= STATE.currentZoneName then
+        _lastBreakScan = now()
+        _breakCacheZone = STATE.currentZoneName
+        _breakCache = {}
+        pcall(function()
+            local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
+            if model then
+                for _, d in ipairs(model:GetDescendants()) do
+                    if d:IsA("BasePart") and not d.Anchored then
+                        local nm = d.Name:lower()
+                        local isBreakable = d:GetAttribute("Health") or d:GetAttribute("Breakable")
+                            or nm:find("coin") or nm:find("breakable") or nm:find("chest")
+                            or nm:find("diamond") or nm:find("present") or nm:find("safe")
+                        if isBreakable then table.insert(_breakCache, d) end
+                    end
+                end
+            end
+        end)
+    end
+
+    local best, bestDist = nil, 90
+    for _, d in ipairs(_breakCache) do
+        if d.Parent then
+            local dist = (d.Position - hrp.Position).Magnitude
+            if dist < bestDist then bestDist = dist; best = d end
+        end
+    end
+    if best then
+        pcall(function()
+            hrp.CFrame = CFrame.new(best.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
+        end)
+    end
+end
+
+--============================================================================
+-- 9. AUTO BUY AREA (mở khoá zone kế tiếp)
+--============================================================================
+local AreaBuyer = {}
+
+-- Tìm remote "mua/unlock zone" trong ReplicatedStorage
+local function findBuyRemote()
+    local candidates = {}
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if nm:find("buy") or nm:find("unlock") or nm:find("zone") or nm:find("area") then
+                    table.insert(candidates, d)
+                end
+            end
+        end
+    end)
+    return candidates
+end
+
+-- Thử fire ProximityPrompt của cổng zone kế tiếp
+local function fireGatePrompt(zoneName)
+    local model = ZoneFinder.findZoneModel(zoneName)
+    if not model then return false end
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                fireproximityprompt(d)
+                fired = true
+            end
+        end
+    end)
+    return fired
+end
+
+function AreaBuyer.buyNext()
+    local nextNum = STATE.currentZone + 1
+    local w, zd = findZoneByNumber(nextNum)
+    if not zd then return false end
+
+    -- 1) thử prompt cổng
+    if fireGatePrompt(zd.name) then
+        STATE.action = "Mở khoá area: " .. zd.name
+        STATE.areasBought = STATE.areasBought + 1
+        return true
+    end
+
+    -- 2) thử remote
+    local remotes = findBuyRemote()
+    for _, r in ipairs(remotes) do
+        pcall(function()
+            if r:IsA("RemoteEvent") then
+                r:FireServer(nextNum)
+            else
+                r:InvokeServer(nextNum)
+            end
+        end)
+    end
+
+    -- 3) teleport tới cổng để prompt hiện ra rồi thử lại
+    Teleport.toZone(nextNum)
+    task.wait(0.4)
+    if fireGatePrompt(zd.name) then
+        STATE.action = "Mở khoá area: " .. zd.name
+        STATE.areasBought = STATE.areasBought + 1
+        return true
+    end
+
+    STATE.action = "Đang cố mở khoá: " .. zd.name
+    return false
+end
+
+--============================================================================
+-- 10. ANTI-AFK (chống kick 20 phút)
+--============================================================================
+local AntiAFK = {}
+
+function AntiAFK.start()
+    if not CONFIG.AntiAFK then return end
+    pcall(function()
+        LocalPlayer.Idled:Connect(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+            STATE.lastAntiAFK = now()
+            log("Anti-AFK kích hoạt")
+        end)
+    end)
+    -- vòng lặp nhấn phím định kỳ để chắc chắn không bị đánh dấu AFK
+    task.spawn(function()
+        while STATE.running do
+            task.wait(CONFIG.AntiAFKInterval)
+            if CONFIG.AntiAFK then
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    VirtualUser:ClickButton2(Vector2.new())
+                end)
+                STATE.lastAntiAFK = now()
+            end
+        end
+    end)
+end
+
+--============================================================================
+-- 11. LAG OPTIMIZER (giảm lag, tăng FPS)
+--============================================================================
+local LagOptimizer = {}
+
+function LagOptimizer.apply()
+    if STATE.lagOptimized then return end
+    STATE.action = "Tối ưu hoá giảm lag..."
+    pcall(function()
+        -- Giảm chất lượng render
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        -- Tắt hiệu ứng ánh sáng nặng
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 1e6
+        Lighting.Brightness = 1
+        -- Xoá particle / hiệu ứng trong workspace
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke")
+               or d:IsA("Fire") or d:IsA("Sparkles") or d:IsA("Beam") then
+                d.Enabled = false
+            elseif d:IsA("Explosion") then
+                d.Visible = false
+            end
+        end
+        -- Giảm texture chi tiết
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("Decal") or d:IsA("Texture") then
+                d.Transparency = 1
+            end
+        end
+    end)
+    -- Bật chế độ "low graphics" định kỳ nếu game reset
+    task.spawn(function()
+        while STATE.running do
+            task.wait(15)
+            if CONFIG.LagOptimizer then
+                pcall(function()
+                    settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+                    for _, d in ipairs(Workspace:GetDescendants()) do
+                        if d:IsA("ParticleEmitter") and d.Enabled then d.Enabled = false end
+                    end
+                end)
+            end
+        end
+    end)
+    STATE.lagOptimized = true
+    STATE.action = "Đã tối ưu giảm lag"
+end
+
+--============================================================================
+-- 12. AUTO FARM (đập breakables)
+--    PS99: pet tự đánh breakable khi nhân vật ở gần -> farm = đứng gần breakable
+--    + định kỳ nhảy tới breakable mới + tap để chắc chắn.
+--============================================================================
+local Farmer = {}
+
+function Farmer.tick()
+    if not CONFIG.AutoFarm then return end
+    STATE.action = "Farm breakables @ " .. STATE.currentZoneName
+
+    -- 1) nhảy tới breakable gần nhất
+    if CONFIG.WalkToBreakable then
+        pcall(Teleport.toNearestBreakable)
+    end
+
+    -- 2) tap nhẹ để kích hoạt đòn đánh (một số cơ chế cần)
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(Vector2.new(0.5, 0.5))
+    end)
+
+    -- 3) đảm bảo pet mạnh nhất được equip (nếu có API)
+    Farmer.equipBestPets()
+end
+
+-- Equip pet mạnh nhất (thử nhiều remote/attribute)
+function Farmer.equipBestPets()
+    -- chỉ chạy thưa (mỗi ~30s) để tránh spam
+    if Farmer._lastEquip and now() - Farmer._lastEquip < 30 then return end
+    Farmer._lastEquip = now()
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
+                local nm = d.Name:lower()
+                if nm:find("equip") and nm:find("best") then
+                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                end
+            end
+        end
+    end)
+end
+
+--============================================================================
+-- 13. AUTO HATCH EGG (nếu thiếu pet cho zone)
+--============================================================================
+local Hatcher = {}
+
+-- Tìm egg object trong zone hiện tại
+local function findEggInZone()
+    local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
+    if not model then return nil end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("Model") or d:IsA("BasePart") then
+            local nm = d.Name:lower()
+            if nm:find("egg") then return d end
+        end
+    end
+    return nil
+end
+
+-- Fire remote hatch
+local function fireHatchRemote()
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if nm:find("hatch") or nm:find("open") and nm:find("egg") then
+                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                    fired = true
+                end
+            end
+        end
+    end)
+    return fired
+end
+
+-- Kiểm tra có cần hatch không: nếu số pet < slot hoặc pet yếu
+function Hatcher.needsHatch()
+    if not CONFIG.HatchOnlyIfMissing then return true end
+    local petCount = 0
+    pcall(function()
+        local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Pets")
+        if inv then petCount = #inv:GetChildren() end
+    end)
+    -- nếu chưa biết số pet -> cứ hatch định kỳ
+    return petCount < 20 or petCount == 0
+end
+
+function Hatcher.tick()
+    if not CONFIG.AutoHatch then return end
+    if now() - STATE.lastHatch < CONFIG.HatchInterval then return end
+    STATE.lastHatch = now()
+    if not Hatcher.needsHatch() then return end
+
+    STATE.action = "Hatch egg @ " .. STATE.currentZoneName
+
+    -- 1) thử prompt egg
+    local egg = findEggInZone()
+    local done = false
+    if egg then
+        pcall(function()
+            for _, d in ipairs(egg:GetDescendants()) do
+                if d:IsA("ProximityPrompt") then
+                    fireproximityprompt(d); done = true
+                end
+            end
+        end)
+    end
+    -- 2) thử remote
+    if not done then done = fireHatchRemote() end
+
+    if done then
+        STATE.hatched = STATE.hatched + 1
+    end
+end
+
+--============================================================================
+-- 14. AUTO USE ITEMS (Boost / Fruit / Flag / Potion) khi quest yêu cầu
+--============================================================================
+local ItemUser = {}
+
+-- Danh sách tên item ưu tiên theo loại
+local ITEM_KEYWORDS = {
+    boost  = {"boost","damage","coins","diamonds","lucky","speed"},
+    fruit  = {"fruit","apple","banana","orange","pineapple","rainbow"},
+    flag   = {"flag"},
+    potion = {"potion","elixir","brew"},
+}
+
+-- Tìm & dùng item trong inventory theo loại
+local function useItemOfType(kind)
+    local kws = ITEM_KEYWORDS[kind] or {}
+    local used = false
+    pcall(function()
+        -- thử remote "use item"
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
+                local nm = d.Name:lower()
+                if (nm:find("use") and (nm:find("item") or nm:find("consumable"))) then
+                    -- tìm item trong inventory
+                    local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Backpack")
+                    if inv then
+                        for _, it in ipairs(inv:GetChildren()) do
+                            local inm = it.Name:lower()
+                            for _, kw in ipairs(kws) do
+                                if inm:find(kw) then
+                                    if d:IsA("RemoteEvent") then d:FireServer(it.Name) else d:InvokeServer(it.Name) end
+                                    used = true
+                                    break
+                                end
+                            end
+                            if used then break end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    return used
+end
+
+function ItemUser.tick()
+    if now() - STATE.lastUseItem < CONFIG.UseItemInterval then return end
+    STATE.lastUseItem = now()
+
+    local acted = false
+    if CONFIG.AutoUseBoost  and useItemOfType("boost")  then STATE.action = "Dùng Boost";  acted = true end
+    if CONFIG.AutoUseFruit  and useItemOfType("fruit")  then STATE.action = "Ăn Fruit";    acted = true end
+    if CONFIG.AutoUseFlag   and useItemOfType("flag")   then STATE.action = "Cắm Flag";     acted = true end
+    if CONFIG.AutoUsePotion and useItemOfType("potion") then STATE.action = "Dùng Potion";  acted = true end
+
+    if not acted then
+        -- không có item -> để farm tiếp
+    end
+end
+
+--============================================================================
+-- 15. AUTO RANK QUEST ENGINE
+--    Đọc quest đang active từ GUI, phân loại mục tiêu, chọn hành động.
+--============================================================================
+local QuestEngine = {}
+
+-- Đọc text các quest đang hiển thị
+function QuestEngine.readQuests()
+    local texts = {}
+    pcall(function()
+        for _, gui in ipairs(PlayerGui:GetDescendants()) do
+            if gui:IsA("TextLabel") and gui.Visible and gui.Text and #gui.Text > 6 then
+                local t = gui.Text:lower()
+                if t:find("break") or t:find("hatch") or t:find("collect")
+                   or t:find("use") or t:find("earn") or t:find("unlock")
+                   or t:find("catch") or t:find("find") then
+                    table.insert(texts, gui.Text)
+                end
+            end
+        end
+    end)
+    STATE.quests = texts
+    return texts
+end
+
+-- Phân tích quest -> trả về tập hành động cần làm
+function QuestEngine.analyze(quests)
+    local need = {
+        farm = false, hatch = false, buy = false,
+        usePotion = false, useFruit = false, useFlag = false, useBoost = false,
+        fish = false, dig = false,
+    }
+    for _, q in ipairs(quests) do
+        local t = q:lower()
+        if t:find("break") or t:find("diamond") then need.farm = true end
+        if t:find("hatch") then need.hatch = true end
+        if t:find("unlock") or t:find("area") then need.buy = true end
+        if t:find("potion") then need.usePotion = true end
+        if t:find("fruit") then need.useFruit = true end
+        if t:find("flag") then need.useFlag = true end
+        if t:find("boost") then need.useBoost = true end
+        if t:find("fish") then need.fish = true end
+        if t:find("dig") or t:find("chest") then need.dig = true end
+    end
+    return need
+end
+
+-- Chạy 1 nhịp quest engine
+function QuestEngine.tick()
+    if not CONFIG.AutoRank then return end
+    local quests = QuestEngine.readQuests()
+    local need = QuestEngine.analyze(quests)
+
+    -- luôn farm nếu quest cần break
+    if need.farm then
+        Farmer.tick()
+    end
+
+    -- hatch nếu cần
+    if need.hatch then
+        CONFIG.AutoHatch = true
+        Hatcher.tick()
+    end
+
+    -- dùng item nếu cần
+    if need.usePotion then CONFIG.AutoUsePotion = true end
+    if need.useFruit  then CONFIG.AutoUseFruit  = true end
+    if need.useFlag   then CONFIG.AutoUseFlag   = true end
+    if need.useBoost  then CONFIG.AutoUseBoost  = true end
+
+    -- mở area nếu quest yêu cầu unlock
+    if need.buy and CONFIG.AutoBuyArea then
+        if now() - STATE.lastBuyAttempt > 8 then
+            STATE.lastBuyAttempt = now()
+            AreaBuyer.buyNext()
+        end
+    end
+
+    -- nhận thưởng rank
+    if CONFIG.AutoClaimRankReward then
+        QuestEngine.claimRankRewards()
+    end
+end
+
+-- Nhận thưởng rank (fire remote claim nếu có)
+function QuestEngine.claimRankRewards()
+    if QuestEngine._lastClaim and now() - QuestEngine._lastClaim < 20 then return end
+    QuestEngine._lastClaim = now()
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if (nm:find("claim") or nm:find("reward")) and (nm:find("rank") or nm:find("quest")) then
+                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                end
+            end
+        end
+    end)
+end
+
+--============================================================================
+-- 16. TIẾN TRÌNH WORLD 1 → 4 (auto teleport next area)
+--============================================================================
+local Progression = {}
+
+function Progression.tick()
+    if not CONFIG.AutoTeleport and not CONFIG.AutoBuyArea then return end
+
+    -- 1) thử mở khoá + tiến sang area kế tiếp
+    if CONFIG.AutoBuyArea and now() - STATE.lastBuyAttempt > 10 then
+        STATE.lastBuyAttempt = now()
+        local ok = AreaBuyer.buyNext()
+        if ok and CONFIG.AutoTeleport then
+            task.wait(0.4)
+            Teleport.toZone(STATE.currentZone + 1)
+        end
+    end
+
+    -- 2) nếu đang ở zone cuối của world hiện tại -> chuyển world
+    local list = getWorldZones(STATE.currentWorld)
+    local lastZone = list[#list]
+    if lastZone and STATE.currentZone >= lastZone.n then
+        if STATE.currentWorld < CONFIG.EndWorld then
+            STATE.currentWorld = STATE.currentWorld + 1
+            local nw = getWorldZones(STATE.currentWorld)
+            if nw[1] then
+                Teleport.toZone(nw[1].n)
+                STATE.action = "Chuyển sang World " .. STATE.currentWorld
+                notify("HN KAITUN RANK", "Đã sang World " .. STATE.currentWorld, 4)
+            end
+        end
+    end
+end
+
+--============================================================================
+-- 17. GIAO DIỆN (GUI) - hiển thị stat & điều khiển
+--============================================================================
+local GUI = {}
+
+local COLORS = {
+    bg      = Color3.fromRGB(18, 18, 24),
+    panel   = Color3.fromRGB(28, 28, 38),
+    panel2  = Color3.fromRGB(36, 36, 50),
+    accent  = Color3.fromRGB(0, 200, 255),
+    accent2 = Color3.fromRGB(140, 90, 255),
+    green   = Color3.fromRGB(60, 220, 120),
+    red     = Color3.fromRGB(255, 80, 90),
+    text    = Color3.fromRGB(235, 235, 245),
+    dim     = Color3.fromRGB(150, 150, 170),
+}
+
+local statLabels = {}   -- lưu label để update
+local toggleButtons = {}
+
+local function corner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = parent
+    return c
+end
+
+local function stroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or COLORS.accent
+    s.Thickness = thickness or 1
+    s.Transparency = 0.4
+    s.Parent = parent
+    return s
+end
+
+local function makeLabel(parent, text, size, pos, color, bold)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Size = size
+    l.Position = pos
+    l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+    l.Text = text
+    l.TextColor3 = color or COLORS.text
+    l.TextSize = 14
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+function GUI.build()
+    local old = PlayerGui:FindFirstChild("HN_KAITUN_RANK")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "HN_KAITUN_RANK"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = PlayerGui
+
+    -- Main frame
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.new(0, 340, 0, 0)
+    main.AutomaticSize = Enum.AutomaticSize.Y
+    main.Position = UDim2.new(0, 24, 0, 24)
+    main.BackgroundColor3 = COLORS.bg
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Draggable = true
+    main.Parent = sg
+    corner(main, 12)
+    stroke(main, COLORS.accent, 1.5)
+
+    -- Header
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 54)
+    header.BackgroundColor3 = COLORS.panel
+    header.BorderSizePixel = 0
+    header.Parent = main
+    corner(header, 12)
+
+    local title = makeLabel(header, "HN KAITUN RANK", UDim2.new(1, -70, 0, 26), UDim2.new(0, 14, 0, 8), COLORS.accent, true)
+    title.TextSize = 18
+
+    local subtitle = makeLabel(header, "Pet Simulator 99 • World 1 → 4", UDim2.new(1, -70, 0, 18), UDim2.new(0, 14, 0, 32), COLORS.dim, false)
+    subtitle.TextSize = 12
+
+    -- Nút minimize
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.new(0, 26, 0, 26)
+    minBtn.Position = UDim2.new(1, -64, 0, 14)
+    minBtn.BackgroundColor3 = COLORS.panel2
+    minBtn.Text = "—"
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextColor3 = COLORS.text
+    minBtn.TextSize = 16
+    minBtn.BorderSizePixel = 0
+    minBtn.Parent = header
+    corner(minBtn, 6)
+
+    -- Nút close
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 26, 0, 26)
+    closeBtn.Position = UDim2.new(1, -34, 0, 14)
+    closeBtn.BackgroundColor3 = COLORS.red
+    closeBtn.Text = "X"
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextColor3 = COLORS.text
+    closeBtn.TextSize = 14
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = header
+    corner(closeBtn, 6)
+
+    -- Body
+    local body = Instance.new("Frame")
+    body.Name = "Body"
+    body.Size = UDim2.new(1, 0, 0, 0)
+    body.AutomaticSize = Enum.AutomaticSize.Y
+    body.BackgroundTransparency = 1
+    body.Position = UDim2.new(0, 0, 0, 58)
+    body.Parent = main
+
+    local bodyPad = Instance.new("UIPadding")
+    bodyPad.PaddingLeft = UDim.new(0, 12)
+    bodyPad.PaddingRight = UDim.new(0, 12)
+    bodyPad.PaddingTop = UDim.new(0, 6)
+    bodyPad.PaddingBottom = UDim.new(0, 12)
+    bodyPad.Parent = body
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 8)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = body
+
+    -- ---- Khối STAT ----
+    local statPanel = Instance.new("Frame")
+    statPanel.Size = UDim2.new(1, 0, 0, 0)
+    statPanel.AutomaticSize = Enum.AutomaticSize.Y
+    statPanel.BackgroundColor3 = COLORS.panel
+    statPanel.BorderSizePixel = 0
+    statPanel.LayoutOrder = 1
+    statPanel.Parent = body
+    corner(statPanel, 10)
+
+    local statPad = Instance.new("UIPadding")
+    statPad.PaddingLeft = UDim.new(0, 12)
+    statPad.PaddingRight = UDim.new(0, 12)
+    statPad.PaddingTop = UDim.new(0, 10)
+    statPad.PaddingBottom = UDim.new(0, 10)
+    statPad.Parent = statPanel
+
+    local statList = Instance.new("UIListLayout")
+    statList.Padding = UDim.new(0, 6)
+    statList.SortOrder = Enum.SortOrder.LayoutOrder
+    statList.Parent = statPanel
+
+    local statRowCount = 0
+    local function addStatRow(key, label, color)
+        statRowCount = statRowCount + 1
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 20)
+        row.BackgroundTransparency = 1
+        row.LayoutOrder = statRowCount
+        row.Parent = statPanel
+
+        local nameLbl = makeLabel(row, label, UDim2.new(0.42, 0, 1, 0), UDim2.new(0, 0, 0, 0), COLORS.dim, false)
+        nameLbl.TextSize = 13
+
+        local valLbl = makeLabel(row, "—", UDim2.new(0.58, 0, 1, 0), UDim2.new(0.42, 0, 0, 0), color or COLORS.text, true)
+        valLbl.TextSize = 13
+        valLbl.TextXAlignment = Enum.TextXAlignment.Right
+
+        statLabels[key] = valLbl
+        return row
+    end
+
+    addStatRow("uptime",  "⏱  Uptime",        COLORS.accent)
+    addStatRow("zone",    "🗺  Zone Farm",     COLORS.text)
+    addStatRow("action",  "⚡ Đang làm gì",     COLORS.green)
+    addStatRow("rank",    "🏆 Rank",           COLORS.accent2)
+    addStatRow("antiafk", "🛡  Anti-AFK",       COLORS.green)
+    addStatRow("progress","📈 Tiến trình",      COLORS.dim)
+
+    -- ---- Khối TOGGLE ----
+    local togglePanel = Instance.new("Frame")
+    togglePanel.Size = UDim2.new(1, 0, 0, 0)
+    togglePanel.AutomaticSize = Enum.AutomaticSize.Y
+    togglePanel.BackgroundColor3 = COLORS.panel
+    togglePanel.BorderSizePixel = 0
+    togglePanel.LayoutOrder = 2
+    togglePanel.Parent = body
+    corner(togglePanel, 10)
+
+    local tPad = Instance.new("UIPadding")
+    tPad.PaddingLeft = UDim.new(0, 12)
+    tPad.PaddingRight = UDim.new(0, 12)
+    tPad.PaddingTop = UDim.new(0, 10)
+    tPad.PaddingBottom = UDim.new(0, 10)
+    tPad.Parent = togglePanel
+
+    local tTitle = makeLabel(togglePanel, "TÍNH NĂNG", UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 0, 0), COLORS.accent, true)
+    tTitle.TextSize = 12
+
+    local grid = Instance.new("Frame")
+    grid.Size = UDim2.new(1, 0, 0, 0)
+    grid.AutomaticSize = Enum.AutomaticSize.Y
+    grid.BackgroundTransparency = 1
+    grid.Position = UDim2.new(0, 0, 0, 24)
+    grid.Parent = togglePanel
+
+    local gridLayout = Instance.new("UIGridLayout")
+    gridLayout.CellSize = UDim2.new(0.485, 0, 0, 30)
+    gridLayout.CellPadding = UDim2.new(0.03, 0, 0, 6)
+    gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    gridLayout.Parent = grid
+
+    local function addToggle(key, label, cfgKey)
+        local btn = Instance.new("TextButton")
+        btn.BackgroundColor3 = CONFIG[cfgKey] and COLORS.accent2 or COLORS.panel2
+        btn.Text = (CONFIG[cfgKey] and "✓ " or "✕ ") .. label
+        btn.Font = Enum.Font.GothamMedium
+        btn.TextColor3 = COLORS.text
+        btn.TextSize = 12
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Parent = grid
+        corner(btn, 7)
+        toggleButtons[key] = {btn = btn, cfgKey = cfgKey, label = label}
+        btn.MouseButton1Click:Connect(function()
+            CONFIG[cfgKey] = not CONFIG[cfgKey]
+            btn.BackgroundColor3 = CONFIG[cfgKey] and COLORS.accent2 or COLORS.panel2
+            btn.Text = (CONFIG[cfgKey] and "✓ " or "✕ ") .. label
+        end)
+    end
+
+    addToggle("rank",    "Auto Rank",    "AutoRank")
+    addToggle("farm",    "Auto Farm",    "AutoFarm")
+    addToggle("tp",      "Auto Teleport","AutoTeleport")
+    addToggle("buy",     "Auto Buy Area","AutoBuyArea")
+    addToggle("hatch",   "Auto Hatch",   "AutoHatch")
+    addToggle("boost",   "Auto Boost",   "AutoUseBoost")
+    addToggle("fruit",   "Auto Fruit",   "AutoUseFruit")
+    addToggle("flag",    "Auto Flag",    "AutoUseFlag")
+    addToggle("potion",  "Auto Potion",  "AutoUsePotion")
+    addToggle("antiafk", "Anti-AFK",     "AntiAFK")
+    addToggle("lag",     "Lag Optimizer","LagOptimizer")
+    addToggle("claim",   "Claim Reward", "AutoClaimRankReward")
+
+    -- Minimize / close logic
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        body.Visible = not minimized
+        main.Size = minimized and UDim2.new(0, 340, 0, 54) or UDim2.new(0, 340, 0, 0)
+        minBtn.Text = minimized and "+" or "—"
+    end)
+    closeBtn.MouseButton1Click:Connect(function()
+        STATE.running = false
+        sg:Destroy()
+        notify("HN KAITUN RANK", "Đã dừng script.", 4)
+    end)
+
+    GUI.sg = sg
+    GUI.main = main
+    notify("HN KAITUN RANK", "Đã khởi động! Chúc bạn farm vui vẻ 🎉", 5)
+end
+
+-- Cập nhật GUI mỗi frame
+function GUI.update()
+    if not statLabels.uptime then return end
+    local up = now() - STATE.startTime
+    statLabels.uptime.Text = fmtUptime(up)
+    statLabels.zone.Text = string.format("W%d • %s", STATE.currentWorld, STATE.currentZoneName)
+    statLabels.action.Text = STATE.action
+    statLabels.rank.Text = string.format("%d • %s", STATE.rank, STATE.rankTitle)
+    statLabels.antiafk.Text = CONFIG.AntiAFK and "BẬT ✓" or "TẮT ✕"
+    statLabels.antiafk.TextColor3 = CONFIG.AntiAFK and COLORS.green or COLORS.red
+    statLabels.progress.Text = string.format("Zone %d/279 • Hatch %d • Area %d",
+        STATE.currentZone, STATE.hatched, STATE.areasBought)
+end
+
+--============================================================================
+-- 18. VÒNG LẶP CHÍNH
+--============================================================================
+local Main = {}
+
+function Main.start()
+    STATE.running = true
+    STATE.startTime = now()
+
+    -- khởi tạo dữ liệu ban đầu
+    DataReader.getRank()
+    DataReader.detectCurrentZone()
+    local _, curZoneData = findZoneByNumber(STATE.currentZone)
+    if curZoneData then
+        STATE.currentZoneName = curZoneData.name
+    end
+
+    -- bật anti-afk & lag optimizer
+    AntiAFK.start()
+    if CONFIG.LagOptimizer then
+        task.spawn(function() task.wait(2); LagOptimizer.apply() end)
+    end
+
+    -- vòng lặp chính
+    task.spawn(function()
+        local lastFarm = 0
+        local lastQuest = 0
+        local lastDetect = 0
+        local lastProgress = 0
+
+        while STATE.running do
+            local t = now()
+
+            -- cập nhật rank & zone mỗi 3s
+            if t - lastDetect >= 3 then
+                lastDetect = t
+                pcall(DataReader.getRank)
+                pcall(DataReader.detectCurrentZone)
+            end
+
+            -- farm liên tục
+            if t - lastFarm >= CONFIG.FarmInterval then
+                lastFarm = t
+                pcall(Farmer.tick)
+            end
+
+            -- quest engine mỗi QuestInterval
+            if t - lastQuest >= CONFIG.QuestInterval then
+                lastQuest = t
+                pcall(QuestEngine.tick)
+            end
+
+            -- hatch & use item (đã có interval riêng bên trong)
+            pcall(Hatcher.tick)
+            pcall(ItemUser.tick)
+
+            -- tiến trình world
+            if t - lastProgress >= 5 then
+                lastProgress = t
+                pcall(Progression.tick)
+            end
+
+            RunService.RenderStepped:Wait()
+        end
+    end)
+
+    -- vòng lặp cập nhật GUI
+    task.spawn(function()
+        while STATE.running do
+            pcall(GUI.update)
+            task.wait(0.2)
+        end
+    end)
+end
+
+--============================================================================
+-- 19. KHỞI CHẠY
+--============================================================================
+local ok, err = pcall(function()
+    GUI.build()
+    Main.start()
+end)
+
+if not ok then
+    warn("[HN KAITUN RANK] Lỗi khởi chạy: " .. tostring(err))
+    notify("HN KAITUN RANK", "Lỗi: " .. tostring(err), 6)
+end

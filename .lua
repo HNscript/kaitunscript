@@ -602,6 +602,14 @@ function DataReader.getCurrency()
         local d = st.Diamonds or st.diamonds or st.Gems or st.gems
         if d then diamonds = tonumber(d) or diamonds end
     end
+    if coins == 0 or diamonds == 0 then
+        local lc = DataReader.getLocalStats()
+        if lc then
+            if lc.Coins then coins = tonumber(lc.Coins) or coins end
+            if lc.Diamonds then diamonds = tonumber(lc.Diamonds) or diamonds end
+            if lc.Gems then diamonds = tonumber(lc.Gems) or diamonds end
+        end
+    end
     pcall(function()
         local ls = LocalPlayer:FindFirstChild("leaderstats")
         if ls then
@@ -624,24 +632,92 @@ end
 
 -- Đọc state thật từ Network.Get Stats (RemoteFunction) — trả về bảng stats nếu có
 -- Thử nhiều dạng tham số vì server có thể yêu cầu Player / userId / không tham số.
+-- Chuẩn hoá kết quả Get Stats: có thể là table phẳng, hoặc {Stats={...}}, hoặc mảng
+local function normalizeStats(res)
+    if type(res) ~= "table" then return nil end
+    local function hasKeys(t)
+        for _, k in ipairs({"Rank","rank","Stars","stars","Coins","coins","Diamonds","diamonds","Gems"}) do
+            if t[k] ~= nil then return true end
+        end
+        return false
+    end
+    if hasKeys(res) then return res end
+    for _, k in ipairs({"Stats","stats","Data","data","Profile","profile","Save","save"}) do
+        local sub = res[k]
+        if type(sub) == "table" and hasKeys(sub) then return sub end
+    end
+    -- mảng: lấy phần tử đầu là table có key
+    for _, v in pairs(res) do
+        if type(v) == "table" and hasKeys(v) then return v end
+    end
+    return nil
+end
+
 function DataReader.getRemoteStats()
     if DataReader._lastStats and now() - (DataReader._lastStatsAt or 0) < 3 then
         return DataReader._lastStats
     end
+    local uid = LocalPlayer.UserId
+    local nm  = LocalPlayer.Name
     local forms = {
         {},
         {LocalPlayer},
-        {LocalPlayer.UserId},
+        {uid},
+        {nm},
+        {{uid}},
+        {{nm}},
+        {"All"},
+        {uid, "All"},
     }
     for _, args in ipairs(forms) do
         local ok, res = Net.invoke("Get Stats", table.unpack(args))
-        if ok and type(res) == "table" then
-            DataReader._lastStats = res
-            DataReader._lastStatsAt = now()
-            return res
+        if ok then
+            local st = normalizeStats(res)
+            if st then
+                DataReader._lastStats = st
+                DataReader._lastStatsAt = now()
+                return st
+            end
         end
     end
     return nil
+end
+
+-- Fallback: đọc số liệu từ các folder dữ liệu trong ReplicatedStorage / Player
+local STAT_KEYS = { "Coins", "Diamonds", "Gems", "Rank", "Stars", "RankLevel" }
+function DataReader.getLocalStats()
+    local out = nil
+    local function scan(container, depth)
+        if out or not container or depth > 3 then return end
+        for _, c in ipairs(container:GetChildren()) do
+            pcall(function()
+                if out then return end
+                local n = c.Name
+                for _, k in ipairs(STAT_KEYS) do
+                    if n == k or n == k .. "s" then
+                        if c:IsA("ValueBase") then
+                            out = out or {}
+                            out[k] = c.Value
+                        elseif c:IsA("NumberValue") then
+                            out = out or {}
+                            out[k] = c.Value
+                        end
+                    end
+                end
+                if c:IsA("Folder") or c:IsA("Model") then
+                    scan(c, depth + 1)
+                end
+            end)
+        end
+    end
+    pcall(function() scan(LocalPlayer, 0) end)
+    pcall(function()
+        for _, name in ipairs({"PlayerStats","Stats","PlayerData","SaveData","Data","Profiles"}) do
+            local f = ReplicatedStorage:FindFirstChild(name)
+            if f then scan(f, 0) end
+        end
+    end)
+    return out
 end
 
 -- Lấy rank hiện tại (số) + số sao
@@ -666,6 +742,13 @@ function DataReader.getRank()
             end
         end
     end)
+    -- Chiến lược 1b: folder dữ liệu local
+    local ls = DataReader.getLocalStats()
+    if ls then
+        if ls.Rank then rank = tonumber(ls.Rank) or rank end
+        if ls.RankLevel then rank = tonumber(ls.RankLevel) or rank end
+        if ls.Stars then stars = tonumber(ls.Stars) or stars end
+    end
     -- Chiến lược 2: đọc từ một attribute/Value nếu có
     pcall(function()
         local v = LocalPlayer:GetAttribute("Rank") or LocalPlayer:GetAttribute("RankNumber")
@@ -689,39 +772,56 @@ function DataReader.detectCurrentZone()
     if not hrp then return STATE.currentZone end
     local pos = hrp.Position
     local best, bestDist = STATE.currentZone, math.huge
-    -- chỉ quét zone của world hiện tại (rẻ hơn nhiều so với quét cả 4 world)
-    pcall(function()
-        for _, z in ipairs(getWorldZones(STATE.currentWorld)) do
+    local insideZone = nil
+
+    -- Hàm kiểm tra: nhân vật có nằm TRONG bounding box của model zone không?
+    local function insideModel(model)
+        local ok, cf, size = pcall(function() return model:GetBoundingBox() end)
+        if not ok or not cf or not size then return false end
+        local p = cf.Position
+        local dx = math.abs(pos.X - p.X)
+        local dz = math.abs(pos.Z - p.Z)
+        local dy = math.abs(pos.Y - p.Y)
+        return dx <= size.X * 0.5 + 5 and dz <= size.Z * 0.5 + 5 and dy <= size.Y * 0.5 + 30
+    end
+
+    local function scanWorld(w)
+        for _, z in ipairs(getWorldZones(w)) do
             local model = ZoneFinder.findZoneModel(z.name)
             if model then
                 local part = ZoneFinder.getModelPart(model)
                 if part then
                     local d = (part.Position - pos).Magnitude
-                    if d < bestDist then bestDist = d; best = z.n end
+                    if d < bestDist then bestDist = d; best = z.n; STATE.currentWorld = w end
+                    if not insideZone and insideModel(model) then
+                        insideZone = z.n; STATE.currentWorld = w
+                    end
                 end
             end
         end
-    end)
+    end
+
+    -- chỉ quét zone của world hiện tại (rẻ hơn nhiều so với quét cả 4 world)
+    pcall(function() scanWorld(STATE.currentWorld) end)
+    if insideZone then
+        STATE.currentZone = insideZone
+        local _, zd = findZoneByNumber(insideZone)
+        if zd then STATE.currentZoneName = zd.name end
+        return STATE.currentZone
+    end
     -- Không khớp world hiện tại -> thử dò sang các world khác (vd acc đang đứng sẵn ở W4)
     if bestDist >= 400 then
         pcall(function()
             for w = 1, 4 do
-                if w ~= STATE.currentWorld then
-                    for _, z in ipairs(getWorldZones(w)) do
-                        local model = ZoneFinder.findZoneModel(z.name)
-                        if model then
-                            local part = ZoneFinder.getModelPart(model)
-                            if part then
-                                local d = (part.Position - pos).Magnitude
-                                if d < bestDist then
-                                    bestDist = d; best = z.n; STATE.currentWorld = w
-                                end
-                            end
-                        end
-                    end
-                end
+                if w ~= STATE.currentWorld then scanWorld(w) end
             end
         end)
+        if insideZone then
+            STATE.currentZone = insideZone
+            local _, zd2 = findZoneByNumber(insideZone)
+            if zd2 then STATE.currentZoneName = zd2.name end
+            return STATE.currentZone
+        end
     end
 
     if bestDist < 400 then
@@ -1037,6 +1137,72 @@ function Interact.firePrompt(p)
         end)
     end
     return fired
+end
+
+-- ---- ClickDetector (nhiều object PS99 dùng ClickDetector thay ProximityPrompt) ----
+local _cdCache, _cdCacheAt = {}, 0
+function Interact.allClickDetectors(force)
+    if not force and now() - _cdCacheAt < 3 and #_cdCache > 0 then
+        local alive = {}
+        for _, c in ipairs(_cdCache) do if c.Parent then table.insert(alive, c) end end
+        if #alive > 0 then return alive end
+    end
+    local list = {}
+    local desc
+    local ok = pcall(function() desc = Workspace:GetDescendants() end)
+    if ok and desc then
+        for _, d in ipairs(desc) do
+            pcall(function()
+                if d:IsA("ClickDetector") then table.insert(list, d) end
+            end)
+        end
+    end
+    _cdCache, _cdCacheAt = list, now()
+    return list
+end
+
+-- Bấm ClickDetector: ưu tiên fireclickdetector (executor), fallback getconnections
+function Interact.clickDetector(cd)
+    if not cd then return false end
+    if type(fireclickdetector) == "function" then
+        local ok = pcall(fireclickdetector, cd, 1)
+        if ok then return true end
+    end
+    local ok2 = fireSignal(cd.MouseClick)
+    if ok2 then return true end
+    pcall(function()
+        if type(getconnections) == "function" then
+            for _, c in ipairs(getconnections(cd.MouseClick)) do
+                pcall(function() c:Fire() end)
+            end
+        end
+    end)
+    return false
+end
+
+-- Tìm ClickDetector theo tên object/parent khớp pattern
+function Interact.clickDetectorByText(patterns)
+    for _, cd in ipairs(Interact.allClickDetectors()) do
+        local par = cd.Parent
+        local nm = (par and par.Name or ""):lower()
+        local pn = (par and par.Parent and par.Parent.Name or ""):lower()
+        for _, pat in ipairs(patterns) do
+            if nm:find(pat) or pn:find(pat) then
+                -- tới gần nếu cần (ClickDetector có MaxActivationDistance)
+                local hrp = charHRP()
+                if hrp and par and par:IsA("BasePart") then
+                    local d = (par.Position - hrp.Position).Magnitude
+                    if d > (cd.MaxActivationDistance or 32) then
+                        pcall(function()
+                            hrp.CFrame = CFrame.new(par.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
+                        end)
+                    end
+                end
+                if Interact.clickDetector(cd) then return true, cd end
+            end
+        end
+    end
+    return false, nil
 end
 
 -- Tìm prompt theo text (ActionText/ObjectText/tên parent) và fire (tự tới gần)
@@ -1759,7 +1925,19 @@ function Hatcher.tick()
         return
     end
 
-    -- 2) Thử bấm trực tiếp nút Hatch trong GUI egg
+    -- 2) ClickDetector trên trứng (nếu game dùng ClickDetector thay prompt)
+    if Interact.clickDetectorByText({ "egg", "hatch" }) then
+        task.wait(0.15)
+        if Hatcher.eggDialogOpen() then Hatcher.handleEggDialog(); return end
+        if Interact.clickText("x99", true) or Interact.clickText("x8", true) then
+            STATE.hatched = STATE.hatched + 1
+            return
+        end
+        STATE.hatched = STATE.hatched + 1
+        return
+    end
+
+    -- 3) Thử bấm trực tiếp nút Hatch trong GUI egg
     if Interact.clickText("^hatch$", true) then
         STATE.hatched = STATE.hatched + 1
     end
@@ -2284,7 +2462,7 @@ function Diagnostics.run()
         mark(r ~= nil, "Remote '" .. nm .. "'", r and (r.ClassName or r.Name) or "KHÔNG THẤY")
     end
 
-    -- 3) Get Stats thật sự trả về gì?
+    -- 3) Get Stats thật sự trả về gì? (kèm fallback đọc folder dữ liệu)
     local st = DataReader.getRemoteStats()
     if st then
         local parts = {}
@@ -2293,7 +2471,14 @@ function Diagnostics.run()
         end
         mark(true, "Get Stats trả về dữ liệu", table.concat(parts, ", "))
     else
-        mark(false, "Get Stats trả về dữ liệu", "nil (có thể cần đứng trong game world)")
+        local lc = DataReader.getLocalStats()
+        if lc then
+            local parts = {}
+            for k, v in pairs(lc) do table.insert(parts, tostring(k) .. "=" .. tostring(v)) end
+            mark(true, "Get Stats (fallback folder dữ liệu)", table.concat(parts, ", "))
+        else
+            mark(false, "Get Stats trả về dữ liệu", "nil — script dùng GUI/attribute thay thế")
+        end
     end
 
     -- 4) GUI / prompt / breakable hiện có
@@ -2311,7 +2496,9 @@ function Diagnostics.run()
         btnCount .. " (PlayerGui có " .. guiDesc .. " object)" ..
         (btnCount > 0 and (" [" .. table.concat(sample, ", ") .. "]") or ""))
     local prompts = Interact.allPrompts(true)
-    mark(#prompts > 0, "ProximityPrompt tìm thấy", #prompts)
+    local cds = Interact.allClickDetectors(true)
+    mark(#prompts + #cds > 0, "Prompt / ClickDetector",
+        string.format("%d prompt + %d clickdetector", #prompts, #cds))
     -- breakable: dùng đúng bộ quét sâu của script
     local hrp = charHRP()
     local brkPart, brkDist = nil, nil
@@ -2725,6 +2912,11 @@ function GUI.update()
     if not statLabels.uptime then return end
     local up = now() - STATE.startTime
     statLabels.uptime.Text = fmtUptime(up)
+    -- đồng bộ tên zone với số zone (tránh hiện sai tên)
+    local _, zsync = findZoneByNumber(STATE.currentZone)
+    if zsync and STATE.currentZoneName ~= zsync.name then
+        STATE.currentZoneName = zsync.name
+    end
     statLabels.zone.Text = string.format("W%d • %s", STATE.currentWorld, STATE.currentZoneName)
     statLabels.action.Text = STATE.action
     statLabels.quest.Text = STATE.questText or "Đang đọc quest..."

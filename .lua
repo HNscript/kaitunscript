@@ -578,32 +578,33 @@ function DataReader.detectCurrentZone()
 end
 
 --============================================================================
--- 7. TÌM MODEL ZONE TRONG WORKSPACE (dùng cho teleport & detect)
+-- 7. TÌM MODEL ZONE + INDEX (dùng cho teleport & detect)
 --============================================================================
 ZoneFinder = {}
 
 local zoneCache = {}
-local zoneIndex = nil          -- bảng {tên zone -> model}, xây 1 lần
-local zonePartCache = {}       -- {tên zone -> BasePart đại diện}
+local zoneIndex = nil
+local zonePartCache = {}
+local MAP_NAMES = {"Map","Map2","Map3","Map4","World1","World2","World3","World4","Zones","Areas","Worlds","Maps"}
 
-local MAP_NAMES = {"Map","Map2","Map3","Map4","World1","World2","World3","World4","Zones","Areas"}
-
--- Xây index 1 lần: quét direct children của các map folder (rẻ)
 local function buildZoneIndex()
     zoneIndex = {}
+    local roots = {Workspace}
     for _, nm in ipairs(MAP_NAMES) do
         local m = Workspace:FindFirstChild(nm)
-        if m then
-            for _, child in ipairs(m:GetChildren()) do
-                if child:IsA("Model") or child:IsA("Folder") then
-                    zoneIndex[child.Name] = child
-                end
+        if m then table.insert(roots, m) end
+    end
+    for _, root in ipairs(roots) do
+        for _, child in ipairs(root:GetChildren()) do
+            if child:IsA("Model") or child:IsA("Folder") then
+                zoneIndex[child.Name] = child
             end
         end
     end
 end
 
 function ZoneFinder.findZoneModel(zoneName)
+    if not zoneName then return nil end
     local cached = zoneCache[zoneName]
     if cached and cached.Parent then return cached end
     zoneCache[zoneName] = nil
@@ -615,7 +616,7 @@ function ZoneFinder.findZoneModel(zoneName)
         return found
     end
 
-    -- fallback: deep search 1 lần (chỉ khi zone không phải direct child)
+    -- fallback: deep search trong các map folder
     for _, nm in ipairs(MAP_NAMES) do
         local m = Workspace:FindFirstChild(nm)
         if m then
@@ -630,13 +631,12 @@ function ZoneFinder.findZoneModel(zoneName)
     return nil
 end
 
--- Lấy 1 BasePart đại diện của model (ưu tiên spawn/center) - có cache
 function ZoneFinder.getModelPart(model)
     if not model then return nil end
     if model:IsA("BasePart") then return model end
     local cached = zonePartCache[model.Name]
     if cached and cached.Parent then return cached end
-    local pref = {"Spawn","Center","Gate","Floor","Base","Main"}
+    local pref = {"Spawn","Center","Gate","Floor","Base","Main","Part"}
     for _, pn in ipairs(pref) do
         local p = model:FindFirstChild(pn, true)
         if p and p:IsA("BasePart") then
@@ -654,70 +654,367 @@ function ZoneFinder.getModelPart(model)
 end
 
 --============================================================================
--- 8. TELEPORT TỚI ZONE
+-- 8. INTERACT — bộ công cụ tương tác THẬT (click GUI, fire prompt)
+--    Đây là phần cốt lõi thay cho việc đoán tên remote.
 --============================================================================
-local Teleport = {}
+local Interact = {}
 
-function Teleport.toZone(zoneNum)
-    local w, zd, idx = findZoneByNumber(zoneNum)
-    if not zd then return false end
-    local char = LocalPlayer.Character
-    if not char then return false end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return false end
+-- Lấy connections của 1 signal (getconnections có ở hầu hết executor)
+local function safeConns(signal)
+    if type(getconnections) ~= "function" then return {} end
+    local ok, res = pcall(getconnections, signal)
+    if ok and type(res) == "table" then return res end
+    return {}
+end
 
-    local model = ZoneFinder.findZoneModel(zd.name)
-    local targetPart = ZoneFinder.getModelPart(model)
-    if not targetPart then
-        STATE.action = "Không tìm thấy zone: " .. zd.name
-        return false
+local function fireSignal(signal)
+    local fired = false
+    for _, c in ipairs(safeConns(signal)) do
+        pcall(function()
+            if c.Enabled == false and c.Enable then c:Enable() end
+            c:Fire()
+            fired = true
+        end)
     end
+    return fired
+end
 
-    local targetPos = targetPart.Position + Vector3.new(0, CONFIG.TeleportHeight, 0)
-    pcall(function()
-        hrp.CFrame = CFrame.new(targetPos)
-    end)
-    STATE.currentWorld = w
-    STATE.currentZone = zoneNum
-    STATE.currentZoneName = zd.name
-    STATE.action = string.format("Teleport → W%d %s", w, zd.name)
-    log(STATE.action)
+function Interact.isButton(o)
+    return o and (o:IsA("GuiButton") or o:IsA("TextButton") or o:IsA("ImageButton"))
+end
+
+function Interact.isVisible(o)
+    local v = o
+    while v and v ~= PlayerGui and v ~= game do
+        if v:IsA("GuiObject") and v.Visible == false then return false end
+        v = v.Parent
+    end
     return true
 end
 
--- Teleport tới breakable gần nhất trong zone hiện tại (để farm)
-local _lastBreakScan = 0
-local _breakCache = {}   -- danh sách breakable part của zone hiện tại
-local _breakCacheZone = nil
+-- Kiểm tra 1 object có thuộc GUI của chính script không (để không tự bấm nhầm)
+local function isOwnGui(o)
+    local v = o
+    while v and v ~= PlayerGui do
+        if v.Name == "HN_KAITUN_RANK" or v.Name == "HN_INSPECTOR" then return true end
+        v = v.Parent
+    end
+    return false
+end
 
-function Teleport.toNearestBreakable()
-    local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-
-    -- làm mới cache mỗi 2.5s hoặc khi đổi zone (tránh quét liên tục -> giảm lag)
-    if now() - _lastBreakScan > 2.5 or #_breakCache == 0 or _breakCacheZone ~= STATE.currentZoneName then
-        _lastBreakScan = now()
-        _breakCacheZone = STATE.currentZoneName
-        _breakCache = {}
-        pcall(function()
-            local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
-            if model then
-                for _, d in ipairs(model:GetDescendants()) do
-                    if d:IsA("BasePart") and not d.Anchored then
-                        local nm = d.Name:lower()
-                        local isBreakable = d:GetAttribute("Health") or d:GetAttribute("Breakable")
-                            or nm:find("coin") or nm:find("breakable") or nm:find("chest")
-                            or nm:find("diamond") or nm:find("present") or nm:find("safe")
-                        if isBreakable then table.insert(_breakCache, d) end
+-- Tìm tất cả button có text/name khớp pattern (string.find, lower-case)
+function Interact.findButtons(pattern, onlyVisible)
+    local list = {}
+    pcall(function()
+        for _, o in ipairs(PlayerGui:GetDescendants()) do
+            if Interact.isButton(o) and not isOwnGui(o) then
+                local txt = tostring(o.Text or o.Name or ""):lower()
+                if (not pattern) or txt:find(pattern) then
+                    if (not onlyVisible) or Interact.isVisible(o) then
+                        table.insert(list, o)
                     end
                 end
             end
+        end
+    end)
+    return list
+end
+
+-- Click 1 GuiButton theo nhiều cách (getconnections -> VirtualUser)
+function Interact.click(btn)
+    if not btn then return false end
+    local ok = fireSignal(btn.Activated)
+    if not ok then ok = fireSignal(btn.MouseButton1Click) end
+    if not ok then
+        pcall(function()
+            fireSignal(btn.MouseButton1Down)
+            fireSignal(btn.MouseButton1Up)
+            ok = true
         end)
     end
+    if not ok then
+        pcall(function()
+            local pos = btn.AbsolutePosition + (btn.AbsoluteSize * 0.5)
+            VirtualUser:CaptureController()
+            if VirtualUser.SetMouseLocation then
+                pcall(function() VirtualUser:SetMouseLocation(pos.X, pos.Y) end)
+            end
+            VirtualUser:ClickButton1(Vector2.new(pos.X, pos.Y))
+        end)
+        ok = true
+    end
+    return ok
+end
 
-    local best, bestDist = nil, 90
+-- Click button đầu tiên khớp pattern; trả về button hoặc nil
+function Interact.clickText(pattern, onlyVisible)
+    local btns = Interact.findButtons(pattern, onlyVisible ~= false)
+    table.sort(btns, function(a, b)
+        return #tostring(a.Text or "") < #tostring(b.Text or "")
+    end)
+    for _, b in ipairs(btns) do
+        if Interact.click(b) then return b end
+    end
+    return nil
+end
+
+-- ---- ProximityPrompt ----
+local function promptPos(p)
+    local parent = p.Parent
+    if parent then
+        if parent:IsA("BasePart") then return parent.Position end
+        local ok, cf = pcall(function() return parent:GetPivot().Position end)
+        if ok and cf then return cf end
+        local ok2, p2 = pcall(function() return parent.Position end)
+        if ok2 and p2 then return p2 end
+    end
+    return nil
+end
+
+local _promptCache, _promptCacheAt = {}, 0
+function Interact.allPrompts(force)
+    if not force and now() - _promptCacheAt < 3 and #_promptCache > 0 then
+        -- lọc bỏ prompt đã mất
+        local alive = {}
+        for _, p in ipairs(_promptCache) do if p.Parent then table.insert(alive, p) end end
+        if #alive > 0 then return alive end
+    end
+    local list = {}
+    pcall(function()
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled ~= false then
+                table.insert(list, d)
+            end
+        end
+    end)
+    _promptCache, _promptCacheAt = list, now()
+    return list
+end
+
+function Interact.promptText(p)
+    return tostring((p.ActionText or "") .. " " .. (p.ObjectText or "") .. " " ..
+        (p.Parent and p.Parent.Name or "")):lower()
+end
+
+function Interact.distToPrompt(p)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return math.huge end
+    local pos = promptPos(p)
+    if not pos then return 0 end
+    return (pos - hrp.Position).Magnitude
+end
+
+-- Dịch chuyển nhân vật tới sát prompt (để prompt kích hoạt được)
+function Interact.moveToPrompt(p, height)
+    local pos = promptPos(p)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if pos and hrp then
+        pcall(function()
+            hrp.CFrame = CFrame.new(pos + Vector3.new(0, height or 5, 0))
+        end)
+        task.wait(0.12)
+    end
+end
+
+-- Fire 1 prompt: ưu tiên fireproximityprompt, fallback InputHold
+function Interact.firePrompt(p)
+    if not p then return false end
+    local fired = false
+    pcall(function()
+        if type(fireproximityprompt) == "function" then
+            fireproximityprompt(p)
+            fired = true
+        end
+    end)
+    if not fired then
+        pcall(function()
+            local old = p.HoldDuration
+            p.HoldDuration = 0
+            p:InputHoldBegin()
+            task.wait(0.05)
+            p:InputHoldEnd()
+            p.HoldDuration = old
+            fired = true
+        end)
+    end
+    return fired
+end
+
+-- Tìm prompt theo text (ActionText/ObjectText/tên parent) và fire (tự tới gần)
+function Interact.firePromptByText(patterns, doMove)
+    for _, p in ipairs(Interact.allPrompts()) do
+        local txt = Interact.promptText(p)
+        for _, pat in ipairs(patterns) do
+            if txt:find(pat) then
+                if doMove and Interact.distToPrompt(p) > (p.MaxActivationDistance or 10) then
+                    Interact.moveToPrompt(p)
+                end
+                if Interact.firePrompt(p) then return true, p end
+            end
+        end
+    end
+    return false, nil
+end
+
+--============================================================================
+-- 9. TELEPORT — nhiều chiến lược (model CFrame -> GUI -> remote)
+--============================================================================
+local Teleport = {}
+
+local function charHRP()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+-- Teleport thẳng tới zone nếu model đã load
+local function teleportByModel(zd)
+    local model = ZoneFinder.findZoneModel(zd.name)
+    local part = model and ZoneFinder.getModelPart(model)
+    local hrp = charHRP()
+    if part and hrp then
+        pcall(function()
+            hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
+        end)
+        return true
+    end
+    return false
+end
+
+-- Teleport bằng GUI của game (mở menu Teleport/World rồi bấm tên zone)
+local function teleportByGUI(zd)
+    -- mở menu
+    Interact.clickText("teleport", true)
+    task.wait(0.2)
+    Interact.clickText("world", true)
+    task.wait(0.2)
+    -- thử bấm theo tên zone
+    local btn = Interact.clickText(zd.name:lower(), true)
+    if btn then return true end
+    -- thử theo "zone <số>"
+    btn = Interact.clickText("zone%s*" .. tostring(zd.n), true)
+    if btn then return true end
+    return false
+end
+
+-- Teleport bằng remote (nếu tìm thấy remote teleport/changezone)
+local function teleportByRemote(zd)
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if nm:find("teleport") or nm:find("changezone") or nm:find("changearea") then
+                    pcall(function()
+                        if d:IsA("RemoteEvent") then
+                            d:FireServer(zd.n, zd.name)
+                        else
+                            d:InvokeServer(zd.n, zd.name)
+                        end
+                        fired = true
+                    end)
+                end
+            end
+        end
+    end)
+    return fired
+end
+
+function Teleport.toZone(zoneNum)
+    local w, zd = findZoneByNumber(zoneNum)
+    if not zd then return false end
+    local hrp = charHRP()
+    if not hrp then return false end
+
+    STATE.currentWorld = w
+    STATE.currentZone = zoneNum
+    STATE.currentZoneName = zd.name
+
+    if teleportByModel(zd) then
+        STATE.action = string.format("Teleport → W%d %s", w, zd.name)
+        log(STATE.action)
+        return true
+    end
+    if teleportByGUI(zd) then
+        STATE.action = string.format("Teleport (GUI) → %s", zd.name)
+        log(STATE.action)
+        return true
+    end
+    if teleportByRemote(zd) then
+        STATE.action = string.format("Teleport (remote) → %s", zd.name)
+        log(STATE.action)
+        return true
+    end
+    STATE.action = "Không teleport được tới " .. zd.name
+    return false
+end
+
+-- Tìm breakable gần nhất trong zone hiện tại
+local _lastBreakScan = 0
+local _breakCache = {}
+local _breakCacheZone = nil
+local BREAK_WORDS = {"coin","breakable","chest","diamond","present","safe","gift",
+    "pinata","piñata","crate","barrel","ore","crystal","pile","vault","reward"}
+
+local function looksBreakable(obj)
+    -- attribute-based
+    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","Damage","Type"}) do
+        if obj:GetAttribute(a) ~= nil then return true end
+    end
+    local nm = obj.Name:lower()
+    for _, w in ipairs(BREAK_WORDS) do
+        if nm:find(w) then return true end
+    end
+    -- tên parent cũng có thể chứa keyword
+    local par = obj.Parent
+    if par and par ~= Workspace then
+        local pn = par.Name:lower()
+        for _, w in ipairs(BREAK_WORDS) do
+            if pn:find(w) then return true end
+        end
+    end
+    return false
+end
+
+local function refreshBreakCache()
+    _lastBreakScan = now()
+    _breakCacheZone = STATE.currentZoneName
+    _breakCache = {}
+    local seen = {}
+    pcall(function()
+        local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
+        if model then
+            -- quét trong zone model (nhẹ, chính xác)
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("BasePart") and looksBreakable(d) and not seen[d] then
+                    seen[d] = true
+                    table.insert(_breakCache, d)
+                end
+            end
+        end
+        -- nếu zone model không có breakable -> quét direct children của Workspace quanh nhân vật
+        if #_breakCache == 0 then
+            local hrp = charHRP()
+            if hrp then
+                for _, d in ipairs(Workspace:GetChildren()) do
+                    if d:IsA("BasePart") and looksBreakable(d)
+                       and (d.Position - hrp.Position).Magnitude < 400 and not seen[d] then
+                        seen[d] = true; table.insert(_breakCache, d)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+function Teleport.toNearestBreakable()
+    local hrp = charHRP()
+    if not hrp then return false end
+    if now() - _lastBreakScan > 2.5 or #_breakCache == 0 or _breakCacheZone ~= STATE.currentZoneName then
+        refreshBreakCache()
+    end
+    local best, bestDist = nil, 120
     for _, d in ipairs(_breakCache) do
         if d.Parent then
             local dist = (d.Position - hrp.Position).Magnitude
@@ -728,85 +1025,87 @@ function Teleport.toNearestBreakable()
         pcall(function()
             hrp.CFrame = CFrame.new(best.Position + Vector3.new(0, CONFIG.TeleportHeight, 0))
         end)
+        return true
     end
+    return false
 end
 
 --============================================================================
--- 9. AUTO BUY AREA (mở khoá zone kế tiếp)
+-- 10. AUTO BUY AREA — mở khoá zone kế (prompt cổng / đập gate / remote)
 --============================================================================
 local AreaBuyer = {}
-
--- Tìm remote "mua/unlock zone" trong ReplicatedStorage
-local function findBuyRemote()
-    local candidates = {}
-    pcall(function()
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
-                local nm = d.Name:lower()
-                if nm:find("buy") or nm:find("unlock") or nm:find("zone") or nm:find("area") then
-                    table.insert(candidates, d)
-                end
-            end
-        end
-    end)
-    return candidates
-end
-
--- Thử fire ProximityPrompt của cổng zone kế tiếp
-local function fireGatePrompt(zoneName)
-    local model = ZoneFinder.findZoneModel(zoneName)
-    if not model then return false end
-    local fired = false
-    pcall(function()
-        for _, d in ipairs(model:GetDescendants()) do
-            if d:IsA("ProximityPrompt") then
-                fireproximityprompt(d)
-                fired = true
-            end
-        end
-    end)
-    return fired
-end
 
 function AreaBuyer.buyNext()
     local nextNum = STATE.currentZone + 1
     local w, zd = findZoneByNumber(nextNum)
     if not zd then return false end
 
-    -- 1) thử prompt cổng
-    if fireGatePrompt(zd.name) then
+    -- 1) Prompt cổng: Buy / Unlock / Open / Pay
+    local ok = Interact.firePromptByText({"unlock","buy","open","pay","purchase"}, true)
+    if ok then
         STATE.action = "Mở khoá area: " .. zd.name
         STATE.areasBought = STATE.areasBought + 1
         return true
     end
 
-    -- 2) thử remote
-    local remotes = findBuyRemote()
-    for _, r in ipairs(remotes) do
-        pcall(function()
-            if r:IsA("RemoteEvent") then
-                r:FireServer(nextNum)
-            else
-                r:InvokeServer(nextNum)
+    -- 2) Gate là breakable có health -> tới gần gate và đập
+    local model = ZoneFinder.findZoneModel(zd.name)
+    local gatePart = nil
+    if model then
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") and (d:GetAttribute("Health") or d:GetAttribute("MaxHealth")) then
+                gatePart = d; break
             end
-        end)
+        end
+    end
+    if gatePart then
+        local hrp = charHRP()
+        if hrp then
+            pcall(function() hrp.CFrame = CFrame.new(gatePart.Position + Vector3.new(0, CONFIG.TeleportHeight, 0)) end)
+        end
+        STATE.action = "Đập cổng gate: " .. zd.name
+        return true
     end
 
-    -- 3) teleport tới cổng để prompt hiện ra rồi thử lại
+    -- 3) Remote buy/unlock nếu có
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                local nm = d.Name:lower()
+                if (nm:find("buy") or nm:find("unlock")) and (nm:find("zone") or nm:find("area") or nm:find("gate")) then
+                    pcall(function()
+                        if d:IsA("RemoteEvent") then d:FireServer(nextNum, zd.name)
+                        else d:InvokeServer(nextNum, zd.name) end
+                        fired = true
+                    end)
+                end
+            end
+        end
+    end)
+    if fired then
+        STATE.action = "Mở khoá (remote): " .. zd.name
+        STATE.areasBought = STATE.areasBought + 1
+        return true
+    end
+
+    -- 4) Thử teleport tới zone kế rồi tìm prompt (giữ nguyên state nếu thất bại)
+    local savedWorld, savedZone, savedName = STATE.currentWorld, STATE.currentZone, STATE.currentZoneName
     Teleport.toZone(nextNum)
-    task.wait(0.4)
-    if fireGatePrompt(zd.name) then
+    task.wait(0.3)
+    if Interact.firePromptByText({"unlock","buy","open","pay"}, true) then
         STATE.action = "Mở khoá area: " .. zd.name
         STATE.areasBought = STATE.areasBought + 1
         return true
     end
+    STATE.currentWorld, STATE.currentZone, STATE.currentZoneName = savedWorld, savedZone, savedName
 
     STATE.action = "Đang cố mở khoá: " .. zd.name
     return false
 end
 
 --============================================================================
--- 10. ANTI-AFK (chống kick 20 phút)
+-- 11. ANTI-AFK
 --============================================================================
 local AntiAFK = {}
 
@@ -814,13 +1113,14 @@ function AntiAFK.start()
     if not CONFIG.AntiAFK then return end
     pcall(function()
         LocalPlayer.Idled:Connect(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new())
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
             STATE.lastAntiAFK = now()
             log("Anti-AFK kích hoạt")
         end)
     end)
-    -- vòng lặp nhấn phím định kỳ để chắc chắn không bị đánh dấu AFK
     task.spawn(function()
         while STATE.running do
             task.wait(CONFIG.AntiAFKInterval)
@@ -836,7 +1136,7 @@ function AntiAFK.start()
 end
 
 --============================================================================
--- 11. LAG OPTIMIZER (giảm lag, tăng FPS)
+-- 12. LAG OPTIMIZER
 --============================================================================
 local LagOptimizer = {}
 
@@ -844,29 +1144,21 @@ function LagOptimizer.apply()
     if STATE.lagOptimized then return end
     STATE.action = "Tối ưu hoá giảm lag..."
     pcall(function()
-        -- Giảm chất lượng render
         settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-        -- Tắt hiệu ứng ánh sáng nặng
         Lighting.GlobalShadows = false
         Lighting.FogEnd = 1e6
         Lighting.Brightness = 1
-        -- Xoá particle / hiệu ứng trong workspace
         for _, d in ipairs(Workspace:GetDescendants()) do
             if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke")
                or d:IsA("Fire") or d:IsA("Sparkles") or d:IsA("Beam") then
-                d.Enabled = false
+                pcall(function() d.Enabled = false end)
             elseif d:IsA("Explosion") then
-                d.Visible = false
-            end
-        end
-        -- Giảm texture chi tiết
-        for _, d in ipairs(Workspace:GetDescendants()) do
-            if d:IsA("Decal") or d:IsA("Texture") then
-                d.Transparency = 1
+                pcall(function() d.Visible = false end)
+            elseif d:IsA("Decal") or d:IsA("Texture") then
+                pcall(function() d.Transparency = 1 end)
             end
         end
     end)
-    -- Bật chế độ "low graphics" định kỳ nếu game reset
     task.spawn(function()
         while STATE.running do
             task.wait(15)
@@ -885,9 +1177,7 @@ function LagOptimizer.apply()
 end
 
 --============================================================================
--- 12. AUTO FARM (đập breakables)
---    PS99: pet tự đánh breakable khi nhân vật ở gần -> farm = đứng gần breakable
---    + định kỳ nhảy tới breakable mới + tap để chắc chắn.
+-- 13. AUTO FARM — tới gần breakable (pet tự đánh) + tap
 --============================================================================
 local Farmer = {}
 
@@ -895,74 +1185,59 @@ function Farmer.tick()
     if not CONFIG.AutoFarm then return end
     STATE.action = "Farm breakables @ " .. STATE.currentZoneName
 
-    -- 1) nhảy tới breakable gần nhất
+    local moved = false
     if CONFIG.WalkToBreakable then
-        pcall(Teleport.toNearestBreakable)
+        local ok, res = pcall(Teleport.toNearestBreakable)
+        moved = ok and res or false
     end
 
-    -- 2) tap nhẹ để kích hoạt đòn đánh (một số cơ chế cần)
+    -- Nếu không tìm thấy breakable -> đi dạo quanh zone để pet gặp breakable
+    if not moved then
+        local hrp = charHRP()
+        if hrp then
+            Farmer._walk = (Farmer._walk or 0) + 1
+            local ang = Farmer._walk * 1.1
+            local r = 18
+            pcall(function()
+                hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r))
+            end)
+        end
+    end
+
+    -- tap nhẹ để kích hoạt đòn đánh
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton1(Vector2.new(0.5, 0.5))
     end)
 
-    -- 3) đảm bảo pet mạnh nhất được equip (nếu có API)
     Farmer.equipBestPets()
 end
 
--- Equip pet mạnh nhất (thử nhiều remote/attribute)
 function Farmer.equipBestPets()
-    -- chỉ chạy thưa (mỗi ~30s) để tránh spam
     if Farmer._lastEquip and now() - Farmer._lastEquip < 30 then return end
     Farmer._lastEquip = now()
-    pcall(function()
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
-                local nm = d.Name:lower()
-                if nm:find("equip") and nm:find("best") then
-                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
-                end
-            end
-        end
-    end)
-end
-
---============================================================================
--- 13. AUTO HATCH EGG (nếu thiếu pet cho zone)
---============================================================================
-local Hatcher = {}
-
--- Tìm egg object trong zone hiện tại
-local function findEggInZone()
-    local model = ZoneFinder.findZoneModel(STATE.currentZoneName)
-    if not model then return nil end
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("Model") or d:IsA("BasePart") then
-            local nm = d.Name:lower()
-            if nm:find("egg") then return d end
-        end
-    end
-    return nil
-end
-
--- Fire remote hatch
-local function fireHatchRemote()
-    local fired = false
+    -- ưu tiên bấm nút "Equip Best" thật trong GUI
+    if Interact.clickText("equip%s*best", true) then return end
+    -- fallback remote
     pcall(function()
         for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
             if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
                 local nm = d.Name:lower()
-                if nm:find("hatch") or nm:find("open") and nm:find("egg") then
-                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
-                    fired = true
+                if nm:find("equip") and nm:find("best") then
+                    pcall(function()
+                        if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                    end)
                 end
             end
         end
     end)
-    return fired
 end
 
--- Kiểm tra có cần hatch không: nếu số pet < slot hoặc pet yếu
+--============================================================================
+-- 14. AUTO HATCH EGG
+--============================================================================
+local Hatcher = {}
+
 function Hatcher.needsHatch()
     if not CONFIG.HatchOnlyIfMissing then return true end
     local petCount = 0
@@ -970,7 +1245,6 @@ function Hatcher.needsHatch()
         local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Pets")
         if inv then petCount = #inv:GetChildren() end
     end)
-    -- nếu chưa biết số pet -> cứ hatch định kỳ
     return petCount < 20 or petCount == 0
 end
 
@@ -982,32 +1256,34 @@ function Hatcher.tick()
 
     STATE.action = "Hatch egg @ " .. STATE.currentZoneName
 
-    -- 1) thử prompt egg
-    local egg = findEggInZone()
-    local done = false
-    if egg then
-        pcall(function()
-            for _, d in ipairs(egg:GetDescendants()) do
-                if d:IsA("ProximityPrompt") then
-                    fireproximityprompt(d); done = true
-                end
-            end
-        end)
+    -- 1) Fire prompt egg/hatch (tự tới gần)
+    local ok = Interact.firePromptByText({"hatch","egg"}, true)
+    if ok then
+        task.wait(0.15)
+        -- menu hatch có thể hiện ra -> bấm Hatch / x8 / x99
+        if Interact.clickText("x99", true) or Interact.clickText("x8", true) then
+            STATE.hatched = STATE.hatched + 1
+            return
+        end
+        if Interact.clickText("hatch", true) then
+            STATE.hatched = STATE.hatched + 1
+            return
+        end
+        STATE.hatched = STATE.hatched + 1
+        return
     end
-    -- 2) thử remote
-    if not done then done = fireHatchRemote() end
 
-    if done then
+    -- 2) Thử bấm trực tiếp nút Hatch trong GUI egg
+    if Interact.clickText("hatch", true) then
         STATE.hatched = STATE.hatched + 1
     end
 end
 
 --============================================================================
--- 14. AUTO USE ITEMS (Boost / Fruit / Flag / Potion) khi quest yêu cầu
+-- 15. AUTO USE ITEMS (Boost / Fruit / Flag / Potion)
 --============================================================================
 local ItemUser = {}
 
--- Danh sách tên item ưu tiên theo loại
 local ITEM_KEYWORDS = {
     boost  = {"boost","damage","coins","diamonds","lucky","speed"},
     fruit  = {"fruit","apple","banana","orange","pineapple","rainbow"},
@@ -1015,60 +1291,39 @@ local ITEM_KEYWORDS = {
     potion = {"potion","elixir","brew"},
 }
 
--- Tìm & dùng item trong inventory theo loại
 local function useItemOfType(kind)
     local kws = ITEM_KEYWORDS[kind] or {}
-    local used = false
-    pcall(function()
-        -- thử remote "use item"
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
-                local nm = d.Name:lower()
-                if (nm:find("use") and (nm:find("item") or nm:find("consumable"))) then
-                    -- tìm item trong inventory
-                    local inv = LocalPlayer:FindFirstChild("Inventory") or LocalPlayer:FindFirstChild("Backpack")
-                    if inv then
-                        for _, it in ipairs(inv:GetChildren()) do
-                            local inm = it.Name:lower()
-                            for _, kw in ipairs(kws) do
-                                if inm:find(kw) then
-                                    if d:IsA("RemoteEvent") then d:FireServer(it.Name) else d:InvokeServer(it.Name) end
-                                    used = true
-                                    break
-                                end
-                            end
-                            if used then break end
-                        end
-                    end
-                end
-            end
-        end
-    end)
-    return used
+    -- 1) Mở tab inventory/items/boosts nếu cần
+    Interact.clickText("items", true)
+    Interact.clickText("inventory", true)
+    Interact.clickText("boosts", true)
+    -- 2) Bấm item khớp keyword
+    for _, kw in ipairs(kws) do
+        local btn = Interact.clickText(kw, true)
+        if btn then return true end
+    end
+    -- 3) fallback: prompt dùng item
+    for _, kw in ipairs(kws) do
+        if Interact.firePromptByText({kw}, false) then return true end
+    end
+    return false
 end
 
 function ItemUser.tick()
     if now() - STATE.lastUseItem < CONFIG.UseItemInterval then return end
     STATE.lastUseItem = now()
 
-    local acted = false
-    if CONFIG.AutoUseBoost  and useItemOfType("boost")  then STATE.action = "Dùng Boost";  acted = true end
-    if CONFIG.AutoUseFruit  and useItemOfType("fruit")  then STATE.action = "Ăn Fruit";    acted = true end
-    if CONFIG.AutoUseFlag   and useItemOfType("flag")   then STATE.action = "Cắm Flag";     acted = true end
-    if CONFIG.AutoUsePotion and useItemOfType("potion") then STATE.action = "Dùng Potion";  acted = true end
-
-    if not acted then
-        -- không có item -> để farm tiếp
-    end
+    if CONFIG.AutoUseBoost  and useItemOfType("boost")  then STATE.action = "Dùng Boost";  return end
+    if CONFIG.AutoUseFruit  and useItemOfType("fruit")  then STATE.action = "Ăn Fruit";    return end
+    if CONFIG.AutoUseFlag   and useItemOfType("flag")   then STATE.action = "Cắm Flag";     return end
+    if CONFIG.AutoUsePotion and useItemOfType("potion") then STATE.action = "Dùng Potion";  return end
 end
 
 --============================================================================
--- 15. AUTO RANK QUEST ENGINE
---    Đọc quest đang active từ GUI, phân loại mục tiêu, chọn hành động.
+-- 16. AUTO RANK QUEST ENGINE
 --============================================================================
 local QuestEngine = {}
 
--- Đọc text các quest đang hiển thị
 function QuestEngine.readQuests()
     local texts = {}
     pcall(function()
@@ -1077,7 +1332,7 @@ function QuestEngine.readQuests()
                 local t = gui.Text:lower()
                 if t:find("break") or t:find("hatch") or t:find("collect")
                    or t:find("use") or t:find("earn") or t:find("unlock")
-                   or t:find("catch") or t:find("find") then
+                   or t:find("catch") or t:find("find") or t:find("defeat") then
                     table.insert(texts, gui.Text)
                 end
             end
@@ -1087,52 +1342,36 @@ function QuestEngine.readQuests()
     return texts
 end
 
--- Phân tích quest -> trả về tập hành động cần làm
 function QuestEngine.analyze(quests)
     local need = {
         farm = false, hatch = false, buy = false,
         usePotion = false, useFruit = false, useFlag = false, useBoost = false,
-        fish = false, dig = false,
     }
     for _, q in ipairs(quests) do
         local t = q:lower()
-        if t:find("break") or t:find("diamond") then need.farm = true end
+        if t:find("break") or t:find("diamond") or t:find("defeat") then need.farm = true end
         if t:find("hatch") then need.hatch = true end
         if t:find("unlock") or t:find("area") then need.buy = true end
         if t:find("potion") then need.usePotion = true end
         if t:find("fruit") then need.useFruit = true end
         if t:find("flag") then need.useFlag = true end
         if t:find("boost") then need.useBoost = true end
-        if t:find("fish") then need.fish = true end
-        if t:find("dig") or t:find("chest") then need.dig = true end
     end
     return need
 end
 
--- Chạy 1 nhịp quest engine
 function QuestEngine.tick()
     if not CONFIG.AutoRank then return end
     local quests = QuestEngine.readQuests()
     local need = QuestEngine.analyze(quests)
 
-    -- luôn farm nếu quest cần break
-    if need.farm then
-        Farmer.tick()
-    end
-
-    -- hatch nếu cần
-    if need.hatch then
-        CONFIG.AutoHatch = true
-        Hatcher.tick()
-    end
-
-    -- dùng item nếu cần
+    if need.farm then Farmer.tick() end
+    if need.hatch then Hatcher.tick() end
     if need.usePotion then CONFIG.AutoUsePotion = true end
     if need.useFruit  then CONFIG.AutoUseFruit  = true end
     if need.useFlag   then CONFIG.AutoUseFlag   = true end
     if need.useBoost  then CONFIG.AutoUseBoost  = true end
 
-    -- mở area nếu quest yêu cầu unlock
     if need.buy and CONFIG.AutoBuyArea then
         if now() - STATE.lastBuyAttempt > 8 then
             STATE.lastBuyAttempt = now()
@@ -1140,22 +1379,25 @@ function QuestEngine.tick()
         end
     end
 
-    -- nhận thưởng rank
     if CONFIG.AutoClaimRankReward then
         QuestEngine.claimRankRewards()
     end
 end
 
--- Nhận thưởng rank (fire remote claim nếu có)
 function QuestEngine.claimRankRewards()
     if QuestEngine._lastClaim and now() - QuestEngine._lastClaim < 20 then return end
     QuestEngine._lastClaim = now()
+    -- 1) bấm nút Claim/Collect/Reward thật trong GUI
+    if Interact.clickText("claim", true) or Interact.clickText("collect", true) then return end
+    -- 2) fallback remote
     pcall(function()
         for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
             if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
                 local nm = d.Name:lower()
                 if (nm:find("claim") or nm:find("reward")) and (nm:find("rank") or nm:find("quest")) then
-                    if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                    pcall(function()
+                        if d:IsA("RemoteEvent") then d:FireServer() else d:InvokeServer() end
+                    end)
                 end
             end
         end
@@ -1163,14 +1405,13 @@ function QuestEngine.claimRankRewards()
 end
 
 --============================================================================
--- 16. TIẾN TRÌNH WORLD 1 → 4 (auto teleport next area)
+-- 17. TIẾN TRÌNH WORLD 1 → 4
 --============================================================================
 local Progression = {}
 
 function Progression.tick()
     if not CONFIG.AutoTeleport and not CONFIG.AutoBuyArea then return end
 
-    -- 1) thử mở khoá + tiến sang area kế tiếp
     if CONFIG.AutoBuyArea and now() - STATE.lastBuyAttempt > 10 then
         STATE.lastBuyAttempt = now()
         local ok = AreaBuyer.buyNext()
@@ -1180,7 +1421,6 @@ function Progression.tick()
         end
     end
 
-    -- 2) nếu đang ở zone cuối của world hiện tại -> chuyển world
     local list = getWorldZones(STATE.currentWorld)
     local lastZone = list[#list]
     if lastZone and STATE.currentZone >= lastZone.n then
@@ -1194,6 +1434,182 @@ function Progression.tick()
             end
         end
     end
+end
+
+--============================================================================
+-- 17.5 INSPECTOR — dump cấu trúc game thật để hiệu chỉnh script
+--============================================================================
+local Inspector = {}
+
+function Inspector.dump()
+    local lines = {}
+    local function add(s) table.insert(lines, s) end
+    add("===== HN KAITUN RANK - INSPECTOR =====")
+    add("Game: " .. tostring(game.PlaceId) .. " | " .. tostring(game.JobId))
+    add("Player: " .. LocalPlayer.Name)
+
+    add("\n--- ReplicatedStorage Remotes ---")
+    local rc = 0
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+                rc = rc + 1
+                if rc <= 250 then
+                    add("  [" .. d.ClassName .. "] " .. d:GetFullName())
+                end
+            end
+        end
+    end)
+    add("  (tổng: " .. rc .. ")")
+
+    add("\n--- Workspace (top-level) ---")
+    pcall(function()
+        for _, d in ipairs(Workspace:GetChildren()) do
+            add("  " .. d.ClassName .. ": " .. d.Name)
+        end
+    end)
+
+    add("\n--- ProximityPrompts (tối đa 120) ---")
+    local pc = 0
+    pcall(function()
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                pc = pc + 1
+                if pc <= 120 then
+                    add(string.format("  %s | Action='%s' Object='%s' Dist=%s",
+                        d:GetFullName(), tostring(d.ActionText), tostring(d.ObjectText),
+                        tostring(d.MaxActivationDistance)))
+                end
+            end
+        end
+    end)
+    add("  (tổng: " .. pc .. ")")
+
+    add("\n--- PlayerGui Buttons (visible, tối đa 150) ---")
+    local bc = 0
+    pcall(function()
+        for _, d in ipairs(PlayerGui:GetDescendants()) do
+            if Interact.isButton(d) and Interact.isVisible(d) then
+                bc = bc + 1
+                if bc <= 150 then
+                    add("  [" .. d.ClassName .. "] '" .. tostring(d.Text or "") .. "' (" .. d:GetFullName() .. ")")
+                end
+            end
+        end
+    end)
+    add("  (tổng visible: " .. bc .. ")")
+
+    add("\n--- Breakable candidates (tối đa 60) ---")
+    local kc = 0
+    pcall(function()
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("BasePart") and looksBreakable(d) then
+                kc = kc + 1
+                if kc <= 60 then
+                    local attrs = {}
+                    for _, a in ipairs({"Health","MaxHealth","Breakable","BreakableType","Type"}) do
+                        local v = d:GetAttribute(a)
+                        if v ~= nil then table.insert(attrs, a .. "=" .. tostring(v)) end
+                    end
+                    add("  " .. d:GetFullName() .. " [" .. table.concat(attrs, ",") .. "]")
+                end
+            end
+        end
+    end)
+    add("  (tổng: " .. kc .. ")")
+
+    add("\n--- Zone models tìm thấy ---")
+    pcall(function()
+        if not zoneIndex then buildZoneIndex() end
+        local shown = 0
+        for name, obj in pairs(zoneIndex) do
+            if obj.Parent then
+                shown = shown + 1
+                if shown <= 80 then add("  " .. name) end
+            end
+        end
+        add("  (tổng zone model: " .. shown .. ")")
+    end)
+
+    local text = table.concat(lines, "\n")
+    print(text)
+    pcall(function() if setclipboard then setclipboard(text) end end)
+    return text, lines
+end
+
+-- Hiển thị inspector trong 1 cửa sổ cuộn
+function Inspector.show()
+    local text = Inspector.dump()
+    local old = PlayerGui:FindFirstChild("HN_INSPECTOR")
+    if old then old:Destroy() end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "HN_INSPECTOR"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 999
+    sg.Parent = PlayerGui
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 520, 0, 420)
+    frame.Position = UDim2.new(0.5, -260, 0.5, -210)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+    frame.BorderSizePixel = 0
+    frame.Parent = sg
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 10); c.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -50, 0, 34)
+    title.Position = UDim2.new(0, 12, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Text = "INSPECTOR — đã copy vào clipboard"
+    title.Font = Enum.Font.GothamBold
+    title.TextColor3 = Color3.fromRGB(0, 200, 255)
+    title.TextSize = 15
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(0, 28, 0, 28)
+    close.Position = UDim2.new(1, -36, 0, 6)
+    close.BackgroundColor3 = Color3.fromRGB(255, 80, 90)
+    close.Text = "X"
+    close.Font = Enum.Font.GothamBold
+    close.TextColor3 = Color3.fromRGB(255, 255, 255)
+    close.BorderSizePixel = 0
+    close.Parent = frame
+    local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 6); c2.Parent = close
+    close.MouseButton1Click:Connect(function() sg:Destroy() end)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -24, 1, -52)
+    scroll.Position = UDim2.new(0, 12, 0, 44)
+    scroll.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+    scroll.BorderSizePixel = 0
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.ScrollBarThickness = 6
+    scroll.Parent = frame
+    local c3 = Instance.new("UICorner"); c3.CornerRadius = UDim.new(0, 8); c3.Parent = scroll
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 8); pad.PaddingRight = UDim.new(0, 8)
+    pad.PaddingTop = UDim.new(0, 8); pad.PaddingBottom = UDim.new(0, 8)
+    pad.Parent = scroll
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -8, 0, 0)
+    lbl.AutomaticSize = Enum.AutomaticSize.Y
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = 12
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 230)
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.TextWrapped = true
+    lbl.Text = text
+    lbl.Parent = scroll
+
+    notify("HN KAITUN RANK", "Đã dump cấu trúc game (xem Console + clipboard)", 6)
 end
 
 --============================================================================
@@ -1445,6 +1861,23 @@ function GUI.build()
     addToggle("antiafk", "Anti-AFK",     "AntiAFK")
     addToggle("lag",     "Lag Optimizer","LagOptimizer")
     addToggle("claim",   "Claim Reward", "AutoClaimRankReward")
+
+    -- Nút Inspector: dump cấu trúc game thật (remotes, prompts, buttons, breakables)
+    local inspectBtn = Instance.new("TextButton")
+    inspectBtn.Size = UDim2.new(1, 0, 0, 30)
+    inspectBtn.Position = UDim2.new(0, 0, 0, 0)
+    inspectBtn.BackgroundColor3 = COLORS.panel2
+    inspectBtn.Text = "🔍 Inspector"
+    inspectBtn.Font = Enum.Font.GothamMedium
+    inspectBtn.TextColor3 = COLORS.accent
+    inspectBtn.TextSize = 12
+    inspectBtn.BorderSizePixel = 0
+    inspectBtn.AutoButtonColor = false
+    inspectBtn.Parent = grid
+    corner(inspectBtn, 7)
+    inspectBtn.MouseButton1Click:Connect(function()
+        pcall(Inspector.show)
+    end)
 
     -- Minimize / close logic
     local minimized = false

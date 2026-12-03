@@ -650,53 +650,221 @@ function DataReader.probeGetStats()
     return out
 end
 
--- Đọc số tiền từ GUI: tìm TextLabel số nằm cạnh icon/nhãn coin|diamond|gem
-function DataReader.getCurrencyFromGUI()
-    local coins, diamonds = nil, nil
-    local function num(t)
-        if not t then return nil end
-        t = tostring(t):gsub(",", ""):gsub("%s", "")
-        local n = tonumber(t)
-        if n then return n end
-        local v, suf = string.match(t, "^([%d%.]+)([KMBTkmbt]?)$")
-        if v then
-            local mult = ({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[(suf or ""):upper()] or 1
-            return tonumber(v) * mult
-        end
-        return nil
+--============================================================================
+-- 6.1 ĐỌC STATS TỪ HUD THẬT CỦA GAME
+--     Remote "Get Stats" trả nil trên server thật -> KHÔNG dùng được.
+--     PS99 hiển thị Coins / Diamonds / Rank / Stars bằng TextLabel trong HUD,
+--     nên ta quét mọi label số + "ngữ cảnh" (tên label, tên parent, tên icon
+--     ImageLabel nằm cạnh) rồi chấm điểm theo từ khoá. Đây là nguồn chính xác
+--     nhất vì nó đúng bằng con số người chơi nhìn thấy trên màn hình.
+--============================================================================
+local HUD_KEYWORDS = {
+    coins    = { "coin", "cash", "money", "gold", "buck" },
+    diamonds = { "diamond", "gem", "crystal" },
+    rank     = { "rank", "level" },
+    stars    = { "star" },
+}
+
+-- "1,234,567" / "12.5K" / "3.4B" / "+250" -> number
+local function parseNum(t)
+    if t == nil then return nil end
+    local s = tostring(t)
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    s = s:gsub("^%+", "")
+    s = s:gsub(",", "")
+    s = s:gsub("%s+", "")
+    local n = tonumber(s)
+    if n then return n end
+    local v, suf = string.match(s, "^(%d+%.?%d*)([KMBTkmbt]?)$")
+    if v then
+        local mult = ({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[(suf or ""):upper()] or 1
+        return tonumber(v) * mult
     end
-    local function ctxName(obj)
-        local parts = {}
-        local o = obj
-        for _ = 1, 5 do
-            if not o then break end
-            table.insert(parts, tostring(o.Name):lower())
-            o = o.Parent
-        end
-        return table.concat(parts, "/")
+    return nil
+end
+
+local function guiRoots()
+    local roots, seen = {}, {}
+    local function add(r)
+        if r and not seen[r] then seen[r] = true; table.insert(roots, r) end
     end
-    pcall(function()
-        for _, g in ipairs(PlayerGui:GetDescendants()) do
-            if (g:IsA("TextLabel") or g:IsA("TextButton")) and g.Text and #g.Text <= 24 then
-                local n = num(g.Text)
-                if n and n >= 0 then
-                    local ctx = ctxName(g)
-                    if not coins and (ctx:find("coin") or ctx:find("cash") or ctx:find("money")) then
-                        coins = n
-                    elseif not diamonds and (ctx:find("diamond") or ctx:find("gem")) then
-                        diamonds = n
+    pcall(function() add(PlayerGui) end)
+    pcall(function() if type(gethui) == "function" then add(gethui()) end end)
+    pcall(function() add(game:GetService("CoreGui")) end)
+    return roots
+end
+
+-- GUI của CHÍNH SCRIPT -> phải bỏ qua khi quét HUD (nếu không sẽ đọc
+-- chính con số script tự in ra, và tên "HN_KAITUN_RANK" còn chứa chữ "rank")
+local OWN_GUI_NAMES = { "hn_kaitun_rank", "hn_inspector", "hn_test" }
+local function isOwnGui(obj)
+    local o = obj
+    for _ = 1, 12 do
+        if not o then return false end
+        local nm = tostring(o.Name):lower()
+        for _, own in ipairs(OWN_GUI_NAMES) do
+            if nm == own then return true end
+        end
+        if nm:find("hn_kaitun", 1, true) or nm:find("hn_inspector", 1, true) or nm:find("hn_test", 1, true) then
+            return true
+        end
+        o = o.Parent
+    end
+    return false
+end
+
+-- Gom "ngữ cảnh" quanh 1 label theo 2 mức GẦN / XA để chấm điểm chính xác.
+--  near = tên label + tên parent + tên các sibling của parent (gồm tên file icon)
+--  far  = tên các ancestor phía trên (KHÔNG lấy sibling của chúng -> tránh nhiễu)
+local function contextOf(label)
+    local near, far = {}, {}
+    table.insert(near, label.Name)
+    local par = label.Parent
+    if par then
+        table.insert(near, par.Name)
+        pcall(function()
+            local n = 0
+            for _, s in ipairs(par:GetChildren()) do
+                n = n + 1
+                if n > 16 then break end
+                if s ~= label then
+                    table.insert(near, s.Name)
+                    if s:IsA("ImageLabel") or s:IsA("ImageButton") then
+                        local img = s.Image or ""
+                        local asset = string.match(img, "([%w_%-]+)%.png") or string.match(img, "([%w_%-]+)%.jpg")
+                        if asset then table.insert(near, asset) end
+                    elseif s:IsA("TextLabel") or s:IsA("TextButton") then
+                        local tx = s.Text or ""
+                        if #tx > 0 and #tx <= 24 and not parseNum(tx) then
+                            table.insert(near, tx)
+                        end
                     end
                 end
             end
-        end
-    end)
-    return coins, diamonds
+        end)
+    end
+    local o = par
+    for _ = 1, 5 do
+        o = o and o.Parent
+        if not o then break end
+        table.insert(far, o.Name)
+    end
+    return table.concat(near, "/"):lower(), table.concat(far, "/"):lower()
 end
 
--- Lấy Coins / Diamonds từ leaderstats hoặc GUI
+-- Quét HUD -> { coins=, diamonds=, rank=, stars= } + danh sách ứng viên (cho Test)
+function DataReader.scanHud()
+    local best = {}
+    local candidates = {}
+    for _, root in ipairs(guiRoots()) do
+        pcall(function()
+            for _, g in ipairs(root:GetDescendants()) do
+                if (g:IsA("TextLabel") or g:IsA("TextButton") or g:IsA("TextBox")) and not isOwnGui(g) then
+                    local txt = g.Text
+                    if txt and #txt > 0 and #txt <= 40 then
+                        local n = parseNum(txt)
+                        local lowerTxt = txt:lower()
+                        -- Text dạng "Rank 12" / "340 Stars" -> tách số ra
+                        local inlineNum = nil
+                        if not n then
+                            local ns = string.match(txt, "([%d][%d,%.]*%s*[KMBTkmbt]?)")
+                            inlineNum = ns and parseNum(ns)
+                        end
+                        if (n and n >= 0) or inlineNum then
+                            local nearCtx, farCtx = contextOf(g)
+                            local lname = g.Name:lower()
+                            for group, kws in pairs(HUD_KEYWORDS) do
+                                local score, hitText = 0, false
+                                for _, kw in ipairs(kws) do
+                                    if lname:find(kw, 1, true) then score = score + 6 end
+                                    if nearCtx:find(kw, 1, true) then score = score + 3 end
+                                    if farCtx:find(kw, 1, true) then score = score + 1 end
+                                    if lowerTxt:find(kw, 1, true) then hitText = true end
+                                end
+                                local val = n
+                                if hitText and inlineNum then
+                                    score = score + 10   -- "Rank 12": chữ + số ngay trong label
+                                    val = inlineNum
+                                end
+                                if score > 0 and val then
+                                    local cur = best[group]
+                                    if not cur or score > cur.score then
+                                        best[group] = { score = score, value = val, text = txt, ctx = nearCtx }
+                                    end
+                                    if #candidates < 80 then
+                                        table.insert(candidates,
+                                            string.format("[%s] %q  <-  %s", group, tostring(txt), nearCtx))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    local out = {}
+    for group, v in pairs(best) do out[group] = v.value end
+    return out, candidates
+end
+
+-- Dò TẤT CẢ label số trong HUD (kể cả không khớp từ khoá) — dùng khi PS99
+-- đổi tên nhãn mà ta chưa biết. Trả về danh sách dòng "text <- ngữ cảnh".
+function DataReader.probeHudAll()
+    local lines, seen = {}, {}
+    for _, root in ipairs(guiRoots()) do
+        pcall(function()
+            for _, g in ipairs(root:GetDescendants()) do
+                if (g:IsA("TextLabel") or g:IsA("TextButton")) and not isOwnGui(g) then
+                    local txt = g.Text
+                    if txt and #txt > 0 and #txt <= 40 then
+                        local n = parseNum(txt)
+                        if not n then
+                            local ns = string.match(txt, "([%d][%d,%.]*%s*[KMBTkmbt]?)")
+                            n = ns and parseNum(ns)
+                        end
+                        if n then
+                            local nearCtx = contextOf(g)
+                            local key = txt .. "|" .. nearCtx
+                            if not seen[key] then
+                                seen[key] = true
+                                table.insert(lines, string.format("%q  <-  %s", txt, nearCtx))
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    return lines
+end
+
+-- Cache 3s: HUD chỉ đổi khi nhặt tiền, không cần quét 23.000 object mỗi frame
+function DataReader.getHudStats()
+    if DataReader._hud and now() - (DataReader._hudAt or 0) < 3 then
+        return DataReader._hud
+    end
+    local ok, hud = pcall(DataReader.scanHud)
+    if ok and type(hud) == "table" then
+        DataReader._hud = hud
+        DataReader._hudAt = now()
+        return hud
+    end
+    return nil
+end
+
+-- Giữ lại API cũ (1 số chỗ có thể gọi)
+function DataReader.getCurrencyFromGUI()
+    local hud = DataReader.getHudStats()
+    if hud then return hud.coins, hud.diamonds end
+    return nil, nil
+end
+
+-- Lấy Coins / Diamonds: remote -> HUD -> folder dữ liệu -> leaderstats
 function DataReader.getCurrency()
     local coins, diamonds = 0, 0
-    -- Chiến lược 0: đọc từ remote THẬT Network.Get Stats
+
+    -- 1) Remote thật (nếu server có trả)
     local st = DataReader.getRemoteStats()
     if st then
         local c = st.Coins or st.coins or st.Money or st.money
@@ -704,30 +872,43 @@ function DataReader.getCurrency()
         local d = st.Diamonds or st.diamonds or st.Gems or st.gems
         if d then diamonds = tonumber(d) or diamonds end
     end
+
+    -- 2) HUD thật của game (nguồn chính khi remote nil)
+    if coins == 0 or diamonds == 0 then
+        local hud = DataReader.getHudStats()
+        if hud then
+            if coins == 0 and hud.coins and hud.coins > 0 then coins = hud.coins end
+            if diamonds == 0 and hud.diamonds and hud.diamonds > 0 then diamonds = hud.diamonds end
+        end
+    end
+
+    -- 3) Folder dữ liệu local
     if coins == 0 or diamonds == 0 then
         local lc = DataReader.getLocalStats()
         if lc then
-            if lc.Coins then coins = tonumber(lc.Coins) or coins end
-            if lc.Diamonds then diamonds = tonumber(lc.Diamonds) or diamonds end
-            if lc.Gems then diamonds = tonumber(lc.Gems) or diamonds end
-        end
-    end
-    pcall(function()
-        local ls = LocalPlayer:FindFirstChild("leaderstats")
-        if ls then
-            for _, v in ipairs(ls:GetChildren()) do
-                local nm = v.Name:lower()
-                if nm:find("coin") then coins = tonumber(v.Value) or 0 end
-                if nm:find("diamond") or nm:find("gem") then diamonds = tonumber(v.Value) or 0 end
+            if coins == 0 and lc.Coins then coins = tonumber(lc.Coins) or coins end
+            if diamonds == 0 and (lc.Diamonds or lc.Gems) then
+                diamonds = tonumber(lc.Diamonds or lc.Gems) or diamonds
             end
         end
-    end)
-    -- fallback: đọc từ GUI (TextLabel số nằm cạnh icon coin/diamond)
-    if coins == 0 or diamonds == 0 then
-        local gc, gd = DataReader.getCurrencyFromGUI()
-        if coins == 0 and gc then coins = gc end
-        if diamonds == 0 and gd then diamonds = gd end
     end
+
+    -- 4) leaderstats
+    if coins == 0 or diamonds == 0 then
+        pcall(function()
+            local ls = LocalPlayer:FindFirstChild("leaderstats")
+            if ls then
+                for _, v in ipairs(ls:GetChildren()) do
+                    local nm = v.Name:lower()
+                    if coins == 0 and nm:find("coin") then coins = tonumber(v.Value) or 0 end
+                    if diamonds == 0 and (nm:find("diamond") or nm:find("gem")) then
+                        diamonds = tonumber(v.Value) or 0
+                    end
+                end
+            end
+        end)
+    end
+
     STATE.coins = coins
     STATE.diamonds = diamonds
     return coins, diamonds
@@ -746,19 +927,15 @@ local function normalizeStats(res)
         end
         return false
     end
-    -- 1) Bảng phẳng {Rank=..,Coins=..}
     if hasKeys(res) then return res end
-    -- 2) Bọc trong {Stats=..}/{Data=..}/{Profile=..}
     for _, k in ipairs({"Stats","stats","Data","data","Profile","profile","Save","save","Player","player"}) do
         if hasKeys(res[k]) then return res[k] end
     end
-    -- 3) Bảng key theo userId / tên người chơi: res[uid] / res[tostring(uid)] / res[name]
     local uid = LocalPlayer and LocalPlayer.UserId
     local nm  = LocalPlayer and LocalPlayer.Name
     for _, k in ipairs({ uid, uid and tostring(uid), nm }) do
         if k ~= nil and hasKeys(res[k]) then return res[k] end
     end
-    -- 4) Mảng các cặp {Name="Rank", Value=5} hoặc {Key="Coins", Value=..}
     local flat = nil
     for _, v in pairs(res) do
         if type(v) == "table" then
@@ -780,6 +957,10 @@ function DataReader.getRemoteStats()
     if DataReader._lastStats and now() - (DataReader._lastStatsAt or 0) < 3 then
         return DataReader._lastStats
     end
+    -- Server đã xác nhận remote trả nil -> tạm bỏ qua 2 phút rồi thử lại 1 lần
+    if DataReader._remoteDead and now() - (DataReader._remoteDeadAt or 0) < 120 then
+        return nil
+    end
     local uid = LocalPlayer.UserId
     local nm  = LocalPlayer.Name
     local forms = {
@@ -792,9 +973,11 @@ function DataReader.getRemoteStats()
         {"All"},
         {uid, "All"},
     }
+    local allNil = true
     for _, args in ipairs(forms) do
         local ok, res = Net.invoke("Get Stats", table.unpack(args))
-        if ok then
+        if ok and res ~= nil then
+            allNil = false
             local st = normalizeStats(res)
             if st then
                 DataReader._lastStats = st
@@ -802,6 +985,12 @@ function DataReader.getRemoteStats()
                 return st
             end
         end
+    end
+    if allNil then
+        DataReader._remoteDead = true
+        DataReader._remoteDeadAt = now()
+    else
+        DataReader._remoteDead = false
     end
     return nil
 end
@@ -818,10 +1007,7 @@ function DataReader.getLocalStats()
                 local n = c.Name
                 for _, k in ipairs(STAT_KEYS) do
                     if n == k or n == k .. "s" then
-                        if c:IsA("ValueBase") then
-                            out = out or {}
-                            out[k] = c.Value
-                        elseif c:IsA("NumberValue") then
+                        if c:IsA("ValueBase") or c:IsA("NumberValue") then
                             out = out or {}
                             out[k] = c.Value
                         end
@@ -843,10 +1029,11 @@ function DataReader.getLocalStats()
     return out
 end
 
--- Lấy rank hiện tại (số) + số sao
+-- Lấy rank hiện tại (số) + số sao: remote -> HUD -> GUI text -> folder -> attribute
 function DataReader.getRank()
     local rank, stars = STATE.rank, STATE.stars
-    -- Chiến lược 0: đọc từ remote THẬT Network.Get Stats
+
+    -- 1) Remote thật
     local st = DataReader.getRemoteStats()
     if st then
         local r = st.Rank or st.rank or st.RankLevel or st.RankNumber
@@ -854,31 +1041,45 @@ function DataReader.getRank()
         local s = st.Stars or st.stars
         if s then stars = tonumber(s) or stars end
     end
-    -- Chiến lược 1: quét GUI tìm "Rank 12" hoặc "12 | Superstar"
-    pcall(function()
-        for _, gui in ipairs(PlayerGui:GetDescendants()) do
-            if gui:IsA("TextLabel") and gui.Text then
-                local r = string.match(gui.Text, "[Rr]ank%s*(%d+)")
-                if r then rank = tonumber(r) end
-                local s = string.match(gui.Text, "(%d+)%s*[Ss]tar")
-                if s then stars = tonumber(s) end
+
+    -- 2) HUD thật (label "Rank 12" / "12" cạnh icon Rank)
+    local hud = DataReader.getHudStats()
+    if hud then
+        if hud.rank and hud.rank > 0 and hud.rank < 100000 then rank = hud.rank end
+        if hud.stars and hud.stars >= 0 then stars = hud.stars end
+    end
+
+    -- 3) Quét text GUI "Rank 12" / "12 Stars"
+    if not rank or rank <= 0 then
+        pcall(function()
+            for _, gui in ipairs(PlayerGui:GetDescendants()) do
+                if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and gui.Text then
+                    local r = string.match(gui.Text, "[Rr]ank%s*(%d+)")
+                    if r then rank = tonumber(r) end
+                    local s = string.match(gui.Text, "(%d+)%s*[Ss]tar")
+                    if s then stars = tonumber(s) end
+                end
             end
-        end
-    end)
-    -- Chiến lược 1b: folder dữ liệu local
+        end)
+    end
+
+    -- 4) Folder dữ liệu local
     local ls = DataReader.getLocalStats()
     if ls then
-        if ls.Rank then rank = tonumber(ls.Rank) or rank end
-        if ls.RankLevel then rank = tonumber(ls.RankLevel) or rank end
+        if rank == nil or rank <= 0 then
+            rank = tonumber(ls.Rank or ls.RankLevel) or rank
+        end
         if ls.Stars then stars = tonumber(ls.Stars) or stars end
     end
-    -- Chiến lược 2: đọc từ một attribute/Value nếu có
+
+    -- 5) Attribute
     pcall(function()
         local v = LocalPlayer:GetAttribute("Rank") or LocalPlayer:GetAttribute("RankNumber")
-        if v then rank = tonumber(v) end
+        if v and (rank == nil or rank <= 0) then rank = tonumber(v) end
         local sv = LocalPlayer:GetAttribute("Stars")
         if sv then stars = tonumber(sv) end
     end)
+
     if rank and rank > 0 then
         STATE.rank = rank
         STATE.rankTitle = RankTitles[rank] or "?"
@@ -886,7 +1087,6 @@ function DataReader.getRank()
     STATE.stars = stars or 0
     return STATE.rank, STATE.stars
 end
-
 -- Xác định zone hiện tại dựa trên vị trí nhân vật
 function DataReader.detectCurrentZone()
     local char = LocalPlayer.Character
@@ -1068,32 +1268,6 @@ function Interact.isVisible(o)
         v = v.Parent
     end
     return true
-end
-
--- Kiểm tra 1 object có thuộc GUI của chính script không (để không tự bấm nhầm)
-local function isOwnGui(o)
-    local v = o
-    while v and v ~= PlayerGui do
-        if v.Name == "HN_KAITUN_RANK" or v.Name == "HN_INSPECTOR" then return true end
-        v = v.Parent
-    end
-    return false
-end
-
--- Lấy danh sách GUI root để quét: PlayerGui + CoreGui (nếu executor cho phép)
-local function guiRoots()
-    local roots = {PlayerGui}
-    pcall(function()
-        local cg = game:GetService("CoreGui")
-        if cg then table.insert(roots, cg) end
-    end)
-    pcall(function()
-        if type(gethui) == "function" then
-            local h = gethui()
-            if h then table.insert(roots, h) end
-        end
-    end)
-    return roots
 end
 
 -- Cache danh sách tất cả button (quét nặng nên chỉ làm mỗi 1.5s)
@@ -2152,23 +2326,29 @@ local QUEST_WORDS = {
 }
 
 function QuestEngine.readQuests()
-    local texts = {}
+    local texts, seen = {}, {}
     for _, root in ipairs(guiRoots()) do
         local desc
         local ok = pcall(function() desc = root:GetDescendants() end)
         if ok and desc then
             for _, gui in ipairs(desc) do
                 pcall(function()
-                    if gui:IsA("TextLabel") and gui.Text and #gui.Text > 6 then
-                        if Interact.isVisible(gui) and not isOwnGui(gui) then
-                            local t = gui.Text:lower()
-                            -- quest thật thường có SỐ (vd "Break 100", "Hatch 5")
-                            local hasNum = t:find("%d") ~= nil
-                            if hasNum then
-                                for _, w in ipairs(QUEST_WORDS) do
-                                    if t:find(w) then
-                                        table.insert(texts, gui.Text)
-                                        return
+                    if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and gui.Text then
+                        local raw = gui.Text
+                        if #raw >= 4 and #raw <= 90 and not isOwnGui(gui) then
+                            if Interact.isVisible(gui) then
+                                local t = raw:lower()
+                                -- quest thật thường có SỐ (vd "Break 100", "Hatch 5", "0/50")
+                                if t:find("%d") then
+                                    for _, w in ipairs(QUEST_WORDS) do
+                                        if t:find(w) then
+                                            local key = raw:gsub("%s+", " ")
+                                            if not seen[key] then
+                                                seen[key] = true
+                                                table.insert(texts, key)
+                                            end
+                                            return
+                                        end
                                     end
                                 end
                             end
@@ -2178,6 +2358,13 @@ function QuestEngine.readQuests()
             end
         end
     end
+    -- Ưu tiên dòng có thanh tiến trình "x / y" (quest đang làm)
+    table.sort(texts, function(a, b)
+        local pa = a:find("%d+%s*/%s*%d+") and 1 or 0
+        local pb = b:find("%d+%s*/%s*%d+") and 1 or 0
+        if pa ~= pb then return pa > pb end
+        return #a < #b
+    end)
     STATE.quests = texts
     return texts
 end
@@ -2620,27 +2807,52 @@ function Diagnostics.run()
         mark(r ~= nil, "Remote '" .. nm .. "'", r and (r.ClassName or r.Name) or "KHÔNG THẤY")
     end
 
-    -- 3) Get Stats thật sự trả về gì? (kèm fallback đọc folder dữ liệu)
+    -- 3) Đọc stats THẬT: remote -> HUD -> folder dữ liệu
     local st = DataReader.getRemoteStats()
+    local hud, hudCand = DataReader.scanHud()
+    local hudParts = {}
+    if hud then
+        for _, k in ipairs({ "coins", "diamonds", "rank", "stars" }) do
+            if hud[k] ~= nil then
+                table.insert(hudParts, k .. "=" .. tostring(hud[k]))
+            end
+        end
+    end
+
     if st then
         local parts = {}
         for k, v in pairs(st) do
             if type(v) ~= "table" then table.insert(parts, tostring(k) .. "=" .. tostring(v)) end
         end
-        mark(true, "Get Stats trả về dữ liệu", table.concat(parts, ", "))
+        mark(true, "Đọc stats (remote Get Stats)", table.concat(parts, ", "))
+    elseif #hudParts > 0 then
+        mark(true, "Đọc stats (HUD thật của game)", table.concat(hudParts, ", "))
     else
         local lc = DataReader.getLocalStats()
         if lc then
             local parts = {}
             for k, v in pairs(lc) do table.insert(parts, tostring(k) .. "=" .. tostring(v)) end
-            mark(true, "Get Stats (fallback folder dữ liệu)", table.concat(parts, ", "))
+            mark(true, "Đọc stats (folder dữ liệu)", table.concat(parts, ", "))
         else
-            mark(false, "Get Stats trả về dữ liệu", "nil — script dùng GUI/attribute thay thế")
+            mark(false, "Đọc stats", "KHÔNG thấy Coins/Diamonds trên HUD — gửi mục 'Dò HUD' cho dev")
         end
     end
 
-    -- 3b) Dò chi tiết Get Stats để khoá đúng tham số
-    add("--- Dò Get Stats (gửi phần này cho dev) ---")
+    -- 3b) Dò HUD: in ra các label số + ngữ cảnh để khoá đúng nhãn
+    add("--- Dò HUD (gửi phần này cho dev) ---")
+    if hudCand and #hudCand > 0 then
+        for i = 1, math.min(#hudCand, 40) do add("  " .. hudCand[i]) end
+    else
+        add("  (không thấy TextLabel số nào khớp coin/diamond/rank/star)")
+    end
+    add("--- Dò TẤT CẢ label số trên HUD (nếu mục trên trống) ---")
+    local allNums = DataReader.probeHudAll()
+    if #allNums > 0 then
+        for i = 1, math.min(#allNums, 30) do add("  " .. allNums[i]) end
+    else
+        add("  (không có label số nào — có thể HUD dùng ImageLabel/RichText)")
+    end
+    add("--- Dò Get Stats (remote) ---")
     for _, line in ipairs(DataReader.probeGetStats()) do
         add("  " .. line)
     end
